@@ -38,7 +38,7 @@ It finds your game on its own, shows your mods and their load order, and writes 
 
 You need a 64-bit Linux PC (x86_64) with Baldur's Gate 3.
 
-1. Download `moonlantern-<version>-linux-x86_64.tar.gz` from the [latest release](https://github.com/knixel-mods/moonlantern/releases/latest) and unpack it.
+1. Download `moonlantern-<version>-linux-x86_64.tar.gz` from the [latest release](https://github.com/knixel-mods/moonlantern/releases/latest) and unpack it. (The "Source code" downloads that GitHub adds to every release are only for building it yourself.)
 2. Open a terminal in the unpacked folder and run `./install.sh`.
 3. Start **MoonLantern** from your apps menu.
 
@@ -65,11 +65,8 @@ Needs Rust (via [rustup](https://rustup.rs)):
 ```sh
 git clone https://github.com/knixel-mods/moonlantern.git
 cd moonlantern
-cargo build --release          # the program: target/release/moonlantern
-sh packaging/make-release.sh   # the download: dist/moonlantern-<version>-linux-x86_64.tar.gz
+cargo build --release    # the program: target/release/moonlantern
 ```
-
-To publish a version: raise `version` in `Cargo.toml`, run the release script, and attach **both** `dist/moonlantern-<version>-linux-x86_64.tar.gz` and its `.sha256` file to a GitHub release tagged `v<version>`. The app's updater only installs a download that matches its fingerprint file.
 
 ## Licence
 

@@ -1,0 +1,22 @@
+# Changelog
+
+## v0.1.0 — first public release
+
+MoonLantern is a mod manager for Baldur's Gate 3 on Linux.
+
+**Download:** `moonlantern-0.1.0-linux-x86_64.tar.gz` (not the "Source code" files, which GitHub adds to every release for developers). Unpack it and run `./install.sh`, or just run `./moonlantern` from the unpacked folder. You need a 64-bit Linux PC (x86_64).
+
+### What it does
+- Finds the game on its own: Steam (normal, Flatpak, Snap), Heroic, Lutris and Bottles, for both the native Linux version and the Windows version through Proton.
+- Shows your load order and installed mods; drag to reorder, double-click to turn mods on or off.
+- Checks requirements and can fix the order for you. Parts of the game itself (GustavX, CrossplayUI, PhotoMode…) are recognised and never reported as missing.
+- Adds mods from `.pak` files or `.zip`, `.7z` and `.rar` downloads, by button or by dropping them on the window.
+- Asks which one to keep when a download contains several versions of the same mod.
+- Backs up your old order on every save, and can lock the order file so the game can't reset it.
+- Installs and updates the Script Extender (Windows version through Proton).
+- Saves load orders to files and loads them again.
+- Updates itself: checks for new MoonLantern versions when it starts.
+
+### Good to know
+- This is an early version. Found a problem? Please [open an issue](https://github.com/knixel-mods/moonlantern/issues).
+- The `.sha256` file is the download's fingerprint. MoonLantern's updater uses it to check future downloads; you can check this one with `sha256sum -c moonlantern-0.1.0-linux-x86_64.tar.gz.sha256`.
