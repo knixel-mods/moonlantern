@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MoonLantern
+GenericName=Mod Manager
+Comment=Manage Baldur's Gate 3 mods and load order on Linux
+Exec=moonlantern
+Icon=moonlantern
+Terminal=false
+Categories=Game;
+Keywords=Baldur's Gate 3;BG3;mods;load order;Script Extender;
+StartupWMClass=moonlantern
