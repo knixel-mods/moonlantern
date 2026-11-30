@@ -27,6 +27,7 @@ It finds your game on its own, shows your mods and their load order, and writes 
 - **One version per mod**: if a download contains several versions of the same mod, MoonLantern asks which one to keep.
 - **Safe saving**: every save keeps a backup of the old order. You can also lock the order file so the game can't reset it.
 - **Script Extender**: installs and updates it from its official release page (Windows version through Proton only).
+- **Profiles**: keep several named load orders (say, "Honour run" and "Everything") and switch between them from the 👤 button. Switching writes that order to the game right away; Save order updates the active profile.
 - **Saved orders**: export your load order to a file, load it again, or copy it as text to share.
 - **Play** button that saves first and then starts the game through Steam.
 - **Stays up to date**: checks for a new MoonLantern version when it starts, and updates itself with one click (the download is checked against its published fingerprint first). You can turn the check off in Settings.
@@ -52,7 +53,7 @@ Prefer not to install? You can also just run `./moonlantern` from the unpacked f
 - **Script Extender** only works with the Windows version through Proton. In Steam, set the game's launch options to
   `WINEDLLOVERRIDES="DWrite=n,b" %command% --skip-launcher`
 - **"Data mismatch" warning**: Larian's launcher shows this when mods or the Script Extender are installed. It's expected. `--skip-launcher` skips that launcher.
-- **Where things are kept**: settings and order backups are in `~/.config/moonlantern`.
+- **Where things are kept**: settings, profiles (`profiles/`) and order backups are in `~/.config/moonlantern`.
 
 ## Problems and ideas
 

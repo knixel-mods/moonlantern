@@ -3,6 +3,7 @@
 use crate::lsx::{version_string, ModRef};
 use crate::mods::{self, DepIssue, Library};
 use crate::paths::{self, Config, Locations};
+use crate::profiles;
 use crate::se::{self, GameBuild, Release};
 use crate::selfupdate::{self, AppRelease};
 use eframe::egui::{
@@ -46,6 +47,20 @@ enum Confirm {
     Remove(PathBuf, String),
     Reload,
     Quit,
+    SwitchProfile(String),
+    DeleteProfile(String),
+}
+
+/// The profile name window: making a new profile, or renaming one.
+enum ProfileAction {
+    New,
+    Rename(String),
+}
+
+struct ProfilePrompt {
+    action: ProfileAction,
+    name: String,
+    error: Option<String>,
 }
 
 /// Progress sent back by the background mod import.
@@ -113,6 +128,9 @@ pub struct ModManagerApp {
     import_job: Option<ImportJob>,
     /// Files dropped or picked while an import was already running; added next.
     import_queue: Vec<PathBuf>,
+    /// Saved profile names, read from the profiles folder.
+    profiles: Vec<String>,
+    profile_prompt: Option<ProfilePrompt>,
     logo: egui::TextureHandle,
 }
 
@@ -211,8 +229,11 @@ impl ModManagerApp {
             dup_pick: Default::default(),
             import_job: None,
             import_queue: Vec::new(),
+            profiles: Vec::new(),
+            profile_prompt: None,
             logo: load_logo(&cc.egui_ctx),
         };
+        app.sync_profiles();
         if app.shot.is_none() && !app.cfg.skip_app_update_check {
             app.app_update_check(&cc.egui_ctx, false);
         }
@@ -233,6 +254,7 @@ impl ModManagerApp {
     fn reload(&mut self) {
         self.locs = Locations::resolve(&self.cfg, self.data_override.as_ref());
         self.lib = Library::scan(&self.locs);
+        self.sync_profiles();
         if let Some(Sel::File(p)) = &self.sel {
             if !p.exists() {
                 self.sel = None;
@@ -244,12 +266,182 @@ impl ModManagerApp {
     fn save(&mut self) -> bool {
         match self.lib.save(&self.locs, self.cfg.lock_after_save) {
             Ok(m) => {
-                self.info(m);
+                // The active profile follows what was last saved to the game.
+                match profiles::write(&profiles::dir(), &self.cfg.active_profile, &self.lib) {
+                    Ok(()) => self.info(m),
+                    Err(e) => self.error(format!("{m} But the profile “{}” couldn't be updated: {e}", self.cfg.active_profile)),
+                }
                 true
             }
             Err(e) => {
                 self.error(e);
                 false
+            }
+        }
+    }
+
+    // ───────────────────────────── Profiles ─────────────────────────────
+
+    /// Read the profile list and make sure the active one exists (a first start makes "Default"
+    /// from the game's current order). Only once the game's data folder is known, so an empty
+    /// order is never stored as someone's Default.
+    fn sync_profiles(&mut self) {
+        if self.locs.data_dir.is_none() {
+            return;
+        }
+        let dir = profiles::dir();
+        match profiles::ensure_active(&dir, &self.cfg.active_profile, &self.lib) {
+            Ok(name) if name != self.cfg.active_profile => self.set_active_profile(name),
+            Ok(_) => {}
+            Err(e) => self.error(format!("Couldn't create the Default profile: {e}")),
+        }
+        self.profiles = profiles::list(&dir);
+    }
+
+    fn set_active_profile(&mut self, name: String) {
+        self.cfg.active_profile = name;
+        if let Err(e) = self.cfg.save() {
+            self.error(format!("Couldn't store settings: {e}"));
+        }
+    }
+
+    /// Load a profile's order and write it to the game straight away.
+    fn switch_profile(&mut self, name: String) {
+        let missing = match self.lib.import_order(&profiles::path(&profiles::dir(), &name)) {
+            Ok(n) => n,
+            Err(e) => {
+                // import_order fails before touching the list, so nothing changed.
+                self.error(format!("Couldn't open the profile “{name}”: {e}"));
+                return;
+            }
+        };
+        // The list now shows this profile's order, so it's the active one even if writing to the
+        // game fails below; a later Save order then stores this order under the right name.
+        self.set_active_profile(name.clone());
+        self.sel = None;
+        if !self.save() {
+            return;
+        }
+        if missing > 0 {
+            self.error(format!("Switched to “{name}”, but {missing} of its mods aren't installed (shown in red)."));
+        } else {
+            self.info(format!("Switched to “{name}” and saved its order to the game."));
+        }
+    }
+
+    fn profile_menu(&mut self, ui: &mut egui::Ui) {
+        let active = self.cfg.active_profile.clone();
+        let label = if active.is_empty() { "Profiles".to_string() } else { active.clone() };
+        let enabled = self.locs.data_dir.is_some();
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.menu_button(format!("👤  {label}"), |ui| {
+                for name in self.profiles.clone() {
+                    let is_active = name == active;
+                    let text = if is_active { format!("✓  {name}") } else { format!("     {name}") };
+                    if ui.add_enabled(!is_active, egui::Button::new(text)).clicked() {
+                        ui.close();
+                        if self.lib.dirty {
+                            self.confirm = Some(Confirm::SwitchProfile(name));
+                        } else {
+                            self.switch_profile(name);
+                        }
+                    }
+                }
+                ui.separator();
+                if ui.button("New profile from this order…").clicked() {
+                    ui.close();
+                    self.profile_prompt = Some(ProfilePrompt { action: ProfileAction::New, name: String::new(), error: None });
+                }
+                if ui.button(format!("Rename “{active}”…")).clicked() {
+                    ui.close();
+                    self.profile_prompt = Some(ProfilePrompt { action: ProfileAction::Rename(active.clone()), name: active.clone(), error: None });
+                }
+                let others: Vec<String> = self.profiles.iter().filter(|n| **n != active).cloned().collect();
+                ui.add_enabled_ui(!others.is_empty(), |ui| {
+                    ui.menu_button("Delete…", |ui| {
+                        for name in others {
+                            if ui.button(&name).clicked() {
+                                ui.close();
+                                self.confirm = Some(Confirm::DeleteProfile(name));
+                            }
+                        }
+                    });
+                })
+                .response
+                .on_disabled_hover_text("The active profile can't be deleted. Switch to another one first.");
+            })
+            .response
+            .on_hover_text("Profiles are named load orders. Pick one to apply it to the game; Save order updates the active one.");
+        });
+    }
+
+    fn profile_window(&mut self, ctx: &egui::Context) {
+        let Some(mut p) = self.profile_prompt.take() else { return };
+        let title = match &p.action {
+            ProfileAction::New => "New profile",
+            ProfileAction::Rename(_) => "Rename profile",
+        };
+        let mut answer = None;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                if matches!(p.action, ProfileAction::New) {
+                    ui.label("The new profile starts with the load order shown now.");
+                }
+                let r = ui.text_edit_singleline(&mut p.name);
+                if !r.has_focus() && !r.lost_focus() && answer.is_none() {
+                    r.request_focus();
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    answer = Some(true);
+                }
+                if let Some(e) = &p.error {
+                    ui.label(RichText::new(e).color(RED));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("OK").color(MIDNIGHT)).fill(MOON)).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            None => self.profile_prompt = Some(p),
+            Some(false) => {}
+            Some(true) => {
+                let dir = profiles::dir();
+                let except = match &p.action {
+                    ProfileAction::Rename(old) => Some(old.as_str()),
+                    ProfileAction::New => None,
+                };
+                let result = profiles::validate_name(&dir, &p.name, except).and_then(|name| match &p.action {
+                    ProfileAction::New => profiles::write(&dir, &name, &self.lib).map(|()| (name, None)),
+                    ProfileAction::Rename(old) => profiles::rename(&dir, old, &name).map(|()| (name, Some(old.clone()))),
+                });
+                match result {
+                    Err(e) => {
+                        p.error = Some(e);
+                        self.profile_prompt = Some(p);
+                    }
+                    Ok((name, None)) => {
+                        // Same order as the game (plus any unsaved changes), so only the name moves.
+                        self.set_active_profile(name.clone());
+                        self.profiles = profiles::list(&dir);
+                        self.info(format!("Made the profile “{name}”. It's now active."));
+                    }
+                    Ok((name, Some(old))) => {
+                        if self.cfg.active_profile == old {
+                            self.set_active_profile(name.clone());
+                        }
+                        self.profiles = profiles::list(&dir);
+                        self.info(format!("Renamed “{old}” to “{name}”."));
+                    }
+                }
             }
         }
     }
@@ -426,6 +618,7 @@ impl ModManagerApp {
         {
             self.save();
         }
+        self.profile_menu(ui);
         if ui.button("🔄  Reload").on_hover_text("Read the Mods folder and the game's order again").clicked() {
             if self.lib.dirty {
                 self.confirm = Some(Confirm::Reload);
@@ -1030,6 +1223,7 @@ impl ModManagerApp {
                 "• Mods on the left are active. They load from top to bottom, so put requirements first.",
                 "• Double-click a mod to turn it on or off, or drag it between the lists and up and down.",
                 "• Press Save order to write it to the game. The old order is backed up first.",
+                "• 👤 Profiles are named load orders. Pick one to apply it to the game; Save order updates the active one.",
                 "• SE means the mod needs Script Extender. ⚠ means a requirement is missing or below it.",
                 "• Larian's launcher warns about a “data mismatch” when mods or the Script Extender are installed. That's expected and harmless.",
             ] {
@@ -1132,6 +1326,8 @@ impl ModManagerApp {
             Some(true) => {
                 draft.data_dir = draft.data_dir.trim().to_string();
                 draft.game_dir = draft.game_dir.trim().to_string();
+                // Profiles may have changed while Settings were open.
+                draft.active_profile = std::mem::take(&mut self.cfg.active_profile);
                 self.cfg = draft;
                 if let Err(e) = self.cfg.save() {
                     self.error(format!("Couldn't store settings: {e}"));
@@ -1371,6 +1567,8 @@ impl ModManagerApp {
             Confirm::Remove(_, name) => ("Remove mod", format!("Move “{name}” to the trash? You can restore it from the trash later."), "Move to trash"),
             Confirm::Reload => ("Unsaved changes", "Reload and lose the changes you haven't saved?".to_string(), "Reload"),
             Confirm::Quit => ("Unsaved changes", "Quit without saving the new order?".to_string(), "Quit without saving"),
+            Confirm::SwitchProfile(name) => ("Unsaved changes", format!("Switch to “{name}” and lose the changes you haven't saved?"), "Switch without saving"),
+            Confirm::DeleteProfile(name) => ("Delete profile", format!("Move the profile “{name}” to the trash? You can restore it from the trash later."), "Move to trash"),
         };
         let mut answer = None;
         egui::Window::new(title)
@@ -1413,6 +1611,15 @@ impl ModManagerApp {
                 Confirm::Quit => {
                     self.allow_quit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Confirm::SwitchProfile(name) => self.switch_profile(name),
+                Confirm::DeleteProfile(name) => {
+                    let dir = profiles::dir();
+                    match mods::remove_package(&profiles::path(&dir, &name)) {
+                        Ok(()) => self.info(format!("Moved the profile “{name}” to the trash.")),
+                        Err(e) => self.error(format!("Couldn't delete “{name}”: {e}")),
+                    }
+                    self.profiles = profiles::list(&dir);
                 }
             },
         }
@@ -1801,5 +2008,6 @@ impl eframe::App for ModManagerApp {
         self.app_update_window(&ctx);
         self.about_window(&ctx);
         self.confirm_window(&ctx);
+        self.profile_window(&ctx);
     }
 }

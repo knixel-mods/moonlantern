@@ -738,6 +738,18 @@ mod tests {
         other.deactivate_all();
         assert_eq!(other.import_order(&order).unwrap(), 1);
         assert_eq!(other.active.len(), lib.active.len());
+        // Profiles: store, wipe, switch back, save, and the game's order matches again.
+        let pdir = root.join("profiles");
+        let _ = std::fs::remove_dir_all(&pdir);
+        crate::profiles::write(&pdir, "Full", &lib).unwrap();
+        let mut sw = Library::scan(&locs);
+        sw.deactivate_all();
+        sw.save(&locs, false).unwrap();
+        assert!(Library::scan(&locs).active.is_empty());
+        sw.import_order(&crate::profiles::path(&pdir, "Full")).unwrap();
+        sw.save(&locs, false).unwrap();
+        let uuids = |l: &Library| l.active.iter().map(|m| m.uuid.clone()).collect::<Vec<_>>();
+        assert_eq!(uuids(&Library::scan(&locs)), uuids(&lib));
         // Importing a zip copies only the .pak inside, by file name.
         let zpath = root.join("m.zip");
         {

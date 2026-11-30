@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Profiles**: keep several named load orders and switch between them from the 👤 button next to Save order. Switching writes that order to the game straight away (with the usual backup). Save order also updates the active profile. New, Rename and Delete (to the trash) are in the same menu. On first start, your current order becomes the "Default" profile. Profiles are stored in `~/.config/moonlantern/profiles/` in the same format as saved order files.
+
 ## v0.1.0 — first public release
 
 MoonLantern is a mod manager for Baldur's Gate 3 on Linux.
