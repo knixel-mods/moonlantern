@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.0
+
+**Download:** `moonlantern-0.2.0-linux-x86_64.tar.gz`. If you already have MoonLantern 0.1.0, it offers this update by itself when it starts (green ⬆ button).
+
+- **Select several mods**: Ctrl-click to add or remove a mod, Shift-click to select a range, just like in a file manager. Drag the selection to move it in the load order or to turn it on or off, or use the buttons (up/down, To top, To bottom, Turn on, Turn off) on all of them at once.
+- **Profiles**: keep several named load orders and switch between them from the 👤 button next to Save order. Switching writes that order to the game straight away (with the usual backup). Save order also updates the active profile. New, Rename and Delete (to the trash) are in the same menu. On first start, your current order becomes the "Default" profile. Profiles are stored in `~/.config/moonlantern/profiles/` in the same format as saved order files.
+
 ## v0.1.0 — first public release
 
 MoonLantern is a mod manager for Baldur's Gate 3 on Linux.

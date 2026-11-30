@@ -4,6 +4,7 @@ mod lsx;
 mod mods;
 mod pak;
 mod paths;
+mod profiles;
 mod se;
 mod selfupdate;
 

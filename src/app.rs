@@ -3,6 +3,7 @@
 use crate::lsx::{version_string, ModRef};
 use crate::mods::{self, DepIssue, Library};
 use crate::paths::{self, Config, Locations};
+use crate::profiles;
 use crate::se::{self, GameBuild, Release};
 use crate::selfupdate::{self, AppRelease};
 use eframe::egui::{
@@ -36,16 +37,37 @@ enum Sel {
     File(PathBuf),
 }
 
-/// What is being dragged: a mod, by its ID.
+/// What is being dragged: one or more mods, by ID, in list order.
 struct Drag {
-    uuid: String,
+    uuids: Vec<String>,
     label: String,
+}
+
+/// Which list a mod row is in; multi-selection stays within one list, like a file manager.
+#[derive(Clone, Copy, PartialEq)]
+enum List {
+    Active,
+    Inactive,
 }
 
 enum Confirm {
     Remove(PathBuf, String),
     Reload,
     Quit,
+    SwitchProfile(String),
+    DeleteProfile(String),
+}
+
+/// The profile name window: making a new profile, or renaming one.
+enum ProfileAction {
+    New,
+    Rename(String),
+}
+
+struct ProfilePrompt {
+    action: ProfileAction,
+    name: String,
+    error: Option<String>,
 }
 
 /// Progress sent back by the background mod import.
@@ -87,7 +109,11 @@ pub struct ModManagerApp {
     data_override: Option<PathBuf>,
     locs: Locations,
     lib: Library,
+    /// What the details panel shows, and the starting point for Shift-click.
     sel: Option<Sel>,
+    /// Every selected mod (Ctrl/Shift-click picks more than one), all in `picked_list`.
+    picked: Vec<String>,
+    picked_list: List,
     search_active: String,
     search_inactive: String,
     status: Option<(String, bool)>,
@@ -113,6 +139,9 @@ pub struct ModManagerApp {
     import_job: Option<ImportJob>,
     /// Files dropped or picked while an import was already running; added next.
     import_queue: Vec<PathBuf>,
+    /// Saved profile names, read from the profiles folder.
+    profiles: Vec<String>,
+    profile_prompt: Option<ProfilePrompt>,
     logo: egui::TextureHandle,
 }
 
@@ -190,6 +219,8 @@ impl ModManagerApp {
             locs,
             lib,
             sel: None,
+            picked: Vec::new(),
+            picked_list: List::Active,
             search_active: String::new(),
             search_inactive: String::new(),
             status: None,
@@ -211,8 +242,11 @@ impl ModManagerApp {
             dup_pick: Default::default(),
             import_job: None,
             import_queue: Vec::new(),
+            profiles: Vec::new(),
+            profile_prompt: None,
             logo: load_logo(&cc.egui_ctx),
         };
+        app.sync_profiles();
         if app.shot.is_none() && !app.cfg.skip_app_update_check {
             app.app_update_check(&cc.egui_ctx, false);
         }
@@ -233,9 +267,10 @@ impl ModManagerApp {
     fn reload(&mut self) {
         self.locs = Locations::resolve(&self.cfg, self.data_override.as_ref());
         self.lib = Library::scan(&self.locs);
+        self.sync_profiles();
         if let Some(Sel::File(p)) = &self.sel {
             if !p.exists() {
-                self.sel = None;
+                self.select(None);
             }
         }
         self.info(format!("Found {} mod packages.", self.lib.installed.len()));
@@ -244,12 +279,182 @@ impl ModManagerApp {
     fn save(&mut self) -> bool {
         match self.lib.save(&self.locs, self.cfg.lock_after_save) {
             Ok(m) => {
-                self.info(m);
+                // The active profile follows what was last saved to the game.
+                match profiles::write(&profiles::dir(), &self.cfg.active_profile, &self.lib) {
+                    Ok(()) => self.info(m),
+                    Err(e) => self.error(format!("{m} But the profile “{}” couldn't be updated: {e}", self.cfg.active_profile)),
+                }
                 true
             }
             Err(e) => {
                 self.error(e);
                 false
+            }
+        }
+    }
+
+    // ───────────────────────────── Profiles ─────────────────────────────
+
+    /// Read the profile list and make sure the active one exists (a first start makes "Default"
+    /// from the game's current order). Only once the game's data folder is known, so an empty
+    /// order is never stored as someone's Default.
+    fn sync_profiles(&mut self) {
+        if self.locs.data_dir.is_none() {
+            return;
+        }
+        let dir = profiles::dir();
+        match profiles::ensure_active(&dir, &self.cfg.active_profile, &self.lib) {
+            Ok(name) if name != self.cfg.active_profile => self.set_active_profile(name),
+            Ok(_) => {}
+            Err(e) => self.error(format!("Couldn't create the Default profile: {e}")),
+        }
+        self.profiles = profiles::list(&dir);
+    }
+
+    fn set_active_profile(&mut self, name: String) {
+        self.cfg.active_profile = name;
+        if let Err(e) = self.cfg.save() {
+            self.error(format!("Couldn't store settings: {e}"));
+        }
+    }
+
+    /// Load a profile's order and write it to the game straight away.
+    fn switch_profile(&mut self, name: String) {
+        let missing = match self.lib.import_order(&profiles::path(&profiles::dir(), &name)) {
+            Ok(n) => n,
+            Err(e) => {
+                // import_order fails before touching the list, so nothing changed.
+                self.error(format!("Couldn't open the profile “{name}”: {e}"));
+                return;
+            }
+        };
+        // The list now shows this profile's order, so it's the active one even if writing to the
+        // game fails below; a later Save order then stores this order under the right name.
+        self.set_active_profile(name.clone());
+        self.select(None);
+        if !self.save() {
+            return;
+        }
+        if missing > 0 {
+            self.error(format!("Switched to “{name}”, but {missing} of its mods aren't installed (shown in red)."));
+        } else {
+            self.info(format!("Switched to “{name}” and saved its order to the game."));
+        }
+    }
+
+    fn profile_menu(&mut self, ui: &mut egui::Ui) {
+        let active = self.cfg.active_profile.clone();
+        let label = if active.is_empty() { "Profiles".to_string() } else { active.clone() };
+        let enabled = self.locs.data_dir.is_some();
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.menu_button(format!("👤  {label}"), |ui| {
+                for name in self.profiles.clone() {
+                    let is_active = name == active;
+                    let text = if is_active { format!("✓  {name}") } else { format!("     {name}") };
+                    if ui.add_enabled(!is_active, egui::Button::new(text)).clicked() {
+                        ui.close();
+                        if self.lib.dirty {
+                            self.confirm = Some(Confirm::SwitchProfile(name));
+                        } else {
+                            self.switch_profile(name);
+                        }
+                    }
+                }
+                ui.separator();
+                if ui.button("New profile from this order…").clicked() {
+                    ui.close();
+                    self.profile_prompt = Some(ProfilePrompt { action: ProfileAction::New, name: String::new(), error: None });
+                }
+                if ui.button(format!("Rename “{active}”…")).clicked() {
+                    ui.close();
+                    self.profile_prompt = Some(ProfilePrompt { action: ProfileAction::Rename(active.clone()), name: active.clone(), error: None });
+                }
+                let others: Vec<String> = self.profiles.iter().filter(|n| **n != active).cloned().collect();
+                ui.add_enabled_ui(!others.is_empty(), |ui| {
+                    ui.menu_button("Delete…", |ui| {
+                        for name in others {
+                            if ui.button(&name).clicked() {
+                                ui.close();
+                                self.confirm = Some(Confirm::DeleteProfile(name));
+                            }
+                        }
+                    });
+                })
+                .response
+                .on_disabled_hover_text("The active profile can't be deleted. Switch to another one first.");
+            })
+            .response
+            .on_hover_text("Profiles are named load orders. Pick one to apply it to the game; Save order updates the active one.");
+        });
+    }
+
+    fn profile_window(&mut self, ctx: &egui::Context) {
+        let Some(mut p) = self.profile_prompt.take() else { return };
+        let title = match &p.action {
+            ProfileAction::New => "New profile",
+            ProfileAction::Rename(_) => "Rename profile",
+        };
+        let mut answer = None;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                if matches!(p.action, ProfileAction::New) {
+                    ui.label("The new profile starts with the load order shown now.");
+                }
+                let r = ui.text_edit_singleline(&mut p.name);
+                if !r.has_focus() && !r.lost_focus() && answer.is_none() {
+                    r.request_focus();
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    answer = Some(true);
+                }
+                if let Some(e) = &p.error {
+                    ui.label(RichText::new(e).color(RED));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("OK").color(MIDNIGHT)).fill(MOON)).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            None => self.profile_prompt = Some(p),
+            Some(false) => {}
+            Some(true) => {
+                let dir = profiles::dir();
+                let except = match &p.action {
+                    ProfileAction::Rename(old) => Some(old.as_str()),
+                    ProfileAction::New => None,
+                };
+                let result = profiles::validate_name(&dir, &p.name, except).and_then(|name| match &p.action {
+                    ProfileAction::New => profiles::write(&dir, &name, &self.lib).map(|()| (name, None)),
+                    ProfileAction::Rename(old) => profiles::rename(&dir, old, &name).map(|()| (name, Some(old.clone()))),
+                });
+                match result {
+                    Err(e) => {
+                        p.error = Some(e);
+                        self.profile_prompt = Some(p);
+                    }
+                    Ok((name, None)) => {
+                        // Same order as the game (plus any unsaved changes), so only the name moves.
+                        self.set_active_profile(name.clone());
+                        self.profiles = profiles::list(&dir);
+                        self.info(format!("Made the profile “{name}”. It's now active."));
+                    }
+                    Ok((name, Some(old))) => {
+                        if self.cfg.active_profile == old {
+                            self.set_active_profile(name.clone());
+                        }
+                        self.profiles = profiles::list(&dir);
+                        self.info(format!("Renamed “{old}” to “{name}”."));
+                    }
+                }
             }
         }
     }
@@ -336,7 +541,7 @@ impl ModManagerApp {
                     self.lib.activate(&u, None);
                     turned_on += 1;
                 }
-                self.sel = Some(Sel::Mod(u));
+                self.select(Some(Sel::Mod(u)));
             }
         }
         if !errs.is_empty() {
@@ -426,6 +631,7 @@ impl ModManagerApp {
         {
             self.save();
         }
+        self.profile_menu(ui);
         if ui.button("🔄  Reload").on_hover_text("Read the Mods folder and the game's order again").clicked() {
             if self.lib.dirty {
                 self.confirm = Some(Confirm::Reload);
@@ -569,6 +775,71 @@ impl ModManagerApp {
 
     // ───────────────────────────── lists ─────────────────────────────
 
+    /// Select one thing (or nothing), dropping any multi-selection.
+    fn select(&mut self, sel: Option<Sel>) {
+        self.picked = match &sel {
+            Some(Sel::Mod(u)) => vec![u.clone()],
+            _ => Vec::new(),
+        };
+        if let Some(Sel::Mod(u)) = &sel {
+            self.picked_list = if self.lib.active_pos(u).is_some() { List::Active } else { List::Inactive };
+        }
+        self.sel = sel;
+    }
+
+    /// A mod row was clicked: plain click selects it, Ctrl adds or removes it, Shift selects
+    /// everything from the last clicked mod to this one. `shown` is the list's visible rows, in order.
+    fn click_mod(&mut self, list: List, shown: &[String], uuid: String, mods: egui::Modifiers) {
+        let same_list = self.picked_list == list && !self.picked.is_empty();
+        let anchor = match &self.sel {
+            Some(Sel::Mod(a)) if same_list => shown.iter().position(|u| u == a),
+            _ => None,
+        };
+        let here = shown.iter().position(|u| *u == uuid);
+        if let (true, Some(a), Some(h)) = (mods.shift, anchor, here) {
+            let range = shown[a.min(h)..=a.max(h)].to_vec();
+            if mods.command {
+                for u in range {
+                    if !self.picked.contains(&u) {
+                        self.picked.push(u);
+                    }
+                }
+            } else {
+                self.picked = range;
+            }
+            // The anchor stays where it is, so another Shift-click measures from the same mod.
+        } else if mods.command && same_list {
+            if let Some(i) = self.picked.iter().position(|u| *u == uuid) {
+                self.picked.remove(i);
+                if self.sel == Some(Sel::Mod(uuid)) {
+                    self.sel = self.picked.last().cloned().map(Sel::Mod);
+                }
+            } else {
+                self.picked.push(uuid.clone());
+                self.sel = Some(Sel::Mod(uuid));
+            }
+        } else {
+            self.select(Some(Sel::Mod(uuid)));
+        }
+    }
+
+    /// The selected mods that are in `list`, in the order they're shown there.
+    fn picked_in(&self, list: List, order: &[String]) -> Vec<String> {
+        if self.picked_list != list {
+            return Vec::new();
+        }
+        order.iter().filter(|u| self.picked.contains(u)).cloned().collect()
+    }
+
+    /// What dragging this row carries: the whole selection if the row is part of it, else just the row.
+    fn drag_payload(group: &[String], uuid: &str, name: &str) -> Drag {
+        if group.len() > 1 && group.iter().any(|u| u == uuid) {
+            Drag { uuids: group.to_vec(), label: format!("{} mods", group.len()) }
+        } else {
+            Drag { uuids: vec![uuid.to_string()], label: name.to_string() }
+        }
+    }
+
     /// One mod row. Returns the row's response.
     #[allow(clippy::too_many_arguments)]
     fn row(
@@ -639,30 +910,28 @@ impl ModManagerApp {
             });
         }
 
-        // buttons
-        let sel_pos = match &self.sel {
-            Some(Sel::Mod(u)) => self.lib.active_pos(u),
-            _ => None,
-        };
+        // buttons: they work on every selected mod
+        let order: Vec<String> = self.lib.active.iter().map(|m| m.uuid.clone()).collect();
+        let group = self.picked_in(List::Active, &order);
+        let first = group.first().and_then(|u| self.lib.active_pos(u));
+        let last = group.last().and_then(|u| self.lib.active_pos(u));
         ui.horizontal_wrapped(|ui| {
-            let en = sel_pos.is_some();
+            let en = !group.is_empty();
             let len = self.lib.active.len();
-            if ui.add_enabled(en && sel_pos != Some(0), egui::Button::new("⏶")).on_hover_text("Move up").clicked() {
-                let p = sel_pos.unwrap();
-                self.lib.move_active(p, p - 1);
+            if ui.add_enabled(en && first != Some(0), egui::Button::new("⏶")).on_hover_text("Move up").clicked() {
+                self.lib.place(&group, first.unwrap() - 1);
             }
-            if ui.add_enabled(en && sel_pos != Some(len.saturating_sub(1)), egui::Button::new("⏷")).on_hover_text("Move down").clicked() {
-                let p = sel_pos.unwrap();
-                self.lib.move_active(p, p + 2);
+            if ui.add_enabled(en && last != Some(len.saturating_sub(1)), egui::Button::new("⏷")).on_hover_text("Move down").clicked() {
+                self.lib.place(&group, last.unwrap() + 2);
             }
             if ui.add_enabled(en, egui::Button::new("To top")).clicked() {
-                self.lib.move_active(sel_pos.unwrap(), 0);
+                self.lib.place(&group, 0);
             }
             if ui.add_enabled(en, egui::Button::new("To bottom")).clicked() {
-                self.lib.move_active(sel_pos.unwrap(), len);
+                self.lib.place(&group, len);
             }
             if ui.add_enabled(en, egui::Button::new("Turn off ➡")).clicked() {
-                self.lib.deactivate(sel_pos.unwrap());
+                self.lib.deactivate_uuids(&group);
             }
             if ui.add_enabled(len > 0, egui::Button::new("Turn all off")).clicked() {
                 self.lib.deactivate_all();
@@ -673,6 +942,8 @@ impl ModManagerApp {
         let pointer = ui.ctx().pointer_latest_pos();
         let mut rows: Vec<(usize, Rect)> = Vec::new();
         let mut actions: Vec<Box<dyn FnOnce(&mut Self)>> = Vec::new();
+        let mut shown: Vec<String> = Vec::new();
+        let mut clicked: Option<(String, egui::Modifiers)> = None;
         let frame_rect = ui.available_rect_before_wrap();
 
         egui::ScrollArea::vertical().id_salt("active").auto_shrink([false, false]).show(ui, |ui| {
@@ -715,14 +986,15 @@ impl ModManagerApp {
                     badges.push((format!("⚠ {n}"), AMBER));
                 }
                 let name = if m.name.is_empty() { m.folder.clone() } else { m.name.clone() };
-                let selected = self.sel == Some(Sel::Mod(m.uuid.clone()));
+                let selected = group.contains(&m.uuid);
                 let resp = Self::row(ui, egui::Id::unique(("active", &m.uuid)), Some(pos + 1), &name, &sub, selected, &badges, missing);
-                resp.dnd_set_drag_payload(Drag { uuid: m.uuid.clone(), label: name.clone() });
+                resp.dnd_set_drag_payload(Self::drag_payload(&group, &m.uuid, &name));
                 let uuid = m.uuid.clone();
+                shown.push(uuid.clone());
                 if resp.double_clicked() {
                     actions.push(Box::new(move |s| s.lib.deactivate(pos)));
                 } else if resp.clicked() {
-                    actions.push(Box::new(move |s| s.sel = Some(Sel::Mod(uuid))));
+                    clicked = Some((uuid, ui.input(|i| i.modifiers)));
                 }
                 rows.push((pos, resp.rect));
             }
@@ -730,6 +1002,9 @@ impl ModManagerApp {
         });
         for a in actions {
             a(self);
+        }
+        if let Some((uuid, mods)) = clicked {
+            self.click_mod(List::Active, &shown, uuid, mods);
         }
 
         // Drop target: where in the order would the dragged mod go?
@@ -752,11 +1027,10 @@ impl ModManagerApp {
                 painter.line_segment([Pos2::new(clip.left(), y), Pos2::new(clip.right(), y)], Stroke::new(2.5, MOON));
                 if ui.input(|i| i.pointer.any_released()) {
                     egui::DragAndDrop::clear_payload(ui.ctx());
-                    match self.lib.active_pos(&drag.uuid) {
-                        Some(from) => self.lib.move_active(from, insert),
-                        None => self.lib.activate(&drag.uuid, Some(insert)),
-                    }
-                    self.sel = Some(Sel::Mod(drag.uuid.clone()));
+                    self.lib.place(&drag.uuids, insert);
+                    // The moved mods stay selected, now in the load order.
+                    self.select(drag.uuids.first().cloned().map(Sel::Mod));
+                    self.picked = drag.uuids.clone();
                 }
             }
         }
@@ -765,13 +1039,11 @@ impl ModManagerApp {
     fn inactive_list(&mut self, ui: &mut egui::Ui) {
         let inactive = self.lib.inactive();
         Self::list_header(ui, "Installed, not active", inactive.len(), &mut self.search_inactive);
-        let sel_uuid = match &self.sel {
-            Some(Sel::Mod(u)) if self.lib.active_pos(u).is_none() => Some(u.clone()),
-            _ => None,
-        };
+        let order: Vec<String> = inactive.iter().filter_map(|&i| self.lib.installed[i].uuid().map(str::to_string)).collect();
+        let group = self.picked_in(List::Inactive, &order);
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(sel_uuid.is_some(), egui::Button::new("⬅ Turn on")).clicked() {
-                self.lib.activate(sel_uuid.as_ref().unwrap(), None);
+            if ui.add_enabled(!group.is_empty(), egui::Button::new("⬅ Turn on")).clicked() {
+                self.lib.place(&group, self.lib.active.len());
             }
             if ui.add_enabled(!inactive.is_empty(), egui::Button::new("Turn all on")).clicked() {
                 for i in &inactive {
@@ -785,6 +1057,8 @@ impl ModManagerApp {
         let drag = egui::DragAndDrop::payload::<Drag>(ui.ctx());
         let frame_rect = ui.available_rect_before_wrap();
         let mut actions: Vec<Box<dyn FnOnce(&mut Self)>> = Vec::new();
+        let mut shown: Vec<String> = Vec::new();
+        let mut clicked: Option<(String, egui::Modifiers)> = None;
         egui::ScrollArea::vertical().id_salt("inactive").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             if inactive.is_empty() {
@@ -810,13 +1084,14 @@ impl ModManagerApp {
                     badges.push(("SE".to_string(), BLUE));
                 }
                 let uuid = meta.module.uuid.clone();
-                let selected = self.sel == Some(Sel::Mod(uuid.clone()));
+                let selected = group.contains(&uuid);
                 let resp = Self::row(ui, egui::Id::unique(("inactive", &m.file)), None, m.display_name(), &sub, selected, &badges, false);
-                resp.dnd_set_drag_payload(Drag { uuid: uuid.clone(), label: m.display_name().to_string() });
+                resp.dnd_set_drag_payload(Self::drag_payload(&group, &uuid, m.display_name()));
+                shown.push(uuid.clone());
                 if resp.double_clicked() {
                     actions.push(Box::new(move |s| s.lib.activate(&uuid, None)));
                 } else if resp.clicked() {
-                    actions.push(Box::new(move |s| s.sel = Some(Sel::Mod(uuid))));
+                    clicked = Some((uuid, ui.input(|i| i.modifiers)));
                 }
             }
 
@@ -835,7 +1110,7 @@ impl ModManagerApp {
                     let resp = Self::row(ui, egui::Id::unique(("ovr", &m.file)), None, &m.file_name, &sub, selected, &[], m.error.is_some());
                     if resp.clicked() {
                         let f = m.file.clone();
-                        actions.push(Box::new(move |s| s.sel = Some(Sel::File(f))));
+                        actions.push(Box::new(move |s| s.select(Some(Sel::File(f)))));
                     }
                 }
             }
@@ -844,15 +1119,19 @@ impl ModManagerApp {
         for a in actions {
             a(self);
         }
+        if let Some((uuid, mods)) = clicked {
+            self.click_mod(List::Inactive, &shown, uuid, mods);
+        }
         if let (Some(drag), Some(ptr)) = (drag, ui.ctx().pointer_latest_pos()) {
-            if frame_rect.contains(ptr) {
-                if let Some(pos) = self.lib.active_pos(&drag.uuid) {
-                    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("dropzone")));
-                    painter.rect_stroke(frame_rect.shrink(2.0), 8.0, Stroke::new(2.0, MOON), StrokeKind::Inside);
-                    if ui.input(|i| i.pointer.any_released()) {
-                        egui::DragAndDrop::clear_payload(ui.ctx());
-                        self.lib.deactivate(pos);
-                    }
+            if frame_rect.contains(ptr) && drag.uuids.iter().any(|u| self.lib.active_pos(u).is_some()) {
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("dropzone")));
+                painter.rect_stroke(frame_rect.shrink(2.0), 8.0, Stroke::new(2.0, MOON), StrokeKind::Inside);
+                if ui.input(|i| i.pointer.any_released()) {
+                    egui::DragAndDrop::clear_payload(ui.ctx());
+                    self.lib.deactivate_uuids(&drag.uuids);
+                    // They stay selected, now in this list.
+                    self.select(drag.uuids.first().cloned().map(Sel::Mod));
+                    self.picked = drag.uuids.clone();
                 }
             }
         }
@@ -893,6 +1172,8 @@ impl ModManagerApp {
     }
 
     fn mod_details(&mut self, ui: &mut egui::Ui, uuid: &str) {
+        // A clicked requirement link; selected at the end, once the mod's details aren't borrowed.
+        let mut go_to: Option<String> = None;
         let pos = self.lib.active_pos(uuid);
         let inst = self.lib.find_installed(uuid);
         let r = inst.and_then(|i| i.meta.as_ref()).map(|m| m.module.clone()).or_else(|| pos.map(|p| self.lib.active[p].clone()));
@@ -974,7 +1255,7 @@ impl ModManagerApp {
                 let name = if d.name.is_empty() { &d.folder } else { &d.name };
                 if installed {
                     if ui.link(name).clicked() {
-                        self.sel = Some(Sel::Mod(d.uuid.clone()));
+                        go_to = Some(d.uuid.clone());
                     }
                 } else {
                     ui.label(name);
@@ -994,7 +1275,7 @@ impl ModManagerApp {
             ui.label(RichText::new(format!("Needed by ({})", needed_by.len())).strong());
             for n in needed_by {
                 if ui.link(&n.name).clicked() {
-                    self.sel = Some(Sel::Mod(n.uuid.clone()));
+                    go_to = Some(n.uuid.clone());
                 }
             }
         }
@@ -1020,6 +1301,9 @@ impl ModManagerApp {
                 }
             }
         });
+        if let Some(u) = go_to {
+            self.select(Some(Sel::Mod(u)));
+        }
     }
 
     fn help(&self, ui: &mut egui::Ui) {
@@ -1029,7 +1313,9 @@ impl ModManagerApp {
             for line in [
                 "• Mods on the left are active. They load from top to bottom, so put requirements first.",
                 "• Double-click a mod to turn it on or off, or drag it between the lists and up and down.",
+                "• Ctrl-click or Shift-click to select several mods, then drag them or use the buttons.",
                 "• Press Save order to write it to the game. The old order is backed up first.",
+                "• 👤 Profiles are named load orders. Pick one to apply it to the game; Save order updates the active one.",
                 "• SE means the mod needs Script Extender. ⚠ means a requirement is missing or below it.",
                 "• Larian's launcher warns about a “data mismatch” when mods or the Script Extender are installed. That's expected and harmless.",
             ] {
@@ -1132,6 +1418,8 @@ impl ModManagerApp {
             Some(true) => {
                 draft.data_dir = draft.data_dir.trim().to_string();
                 draft.game_dir = draft.game_dir.trim().to_string();
+                // Profiles may have changed while Settings were open.
+                draft.active_profile = std::mem::take(&mut self.cfg.active_profile);
                 self.cfg = draft;
                 if let Err(e) = self.cfg.save() {
                     self.error(format!("Couldn't store settings: {e}"));
@@ -1371,6 +1659,8 @@ impl ModManagerApp {
             Confirm::Remove(_, name) => ("Remove mod", format!("Move “{name}” to the trash? You can restore it from the trash later."), "Move to trash"),
             Confirm::Reload => ("Unsaved changes", "Reload and lose the changes you haven't saved?".to_string(), "Reload"),
             Confirm::Quit => ("Unsaved changes", "Quit without saving the new order?".to_string(), "Quit without saving"),
+            Confirm::SwitchProfile(name) => ("Unsaved changes", format!("Switch to “{name}” and lose the changes you haven't saved?"), "Switch without saving"),
+            Confirm::DeleteProfile(name) => ("Delete profile", format!("Move the profile “{name}” to the trash? You can restore it from the trash later."), "Move to trash"),
         };
         let mut answer = None;
         egui::Window::new(title)
@@ -1403,7 +1693,7 @@ impl ModManagerApp {
                             // keep the edited order, minus the removed mod
                             self.lib.active = active.into_iter().filter(|a| Some(&a.uuid) != uuid.as_ref()).collect();
                             self.lib.dirty = was_dirty || uuid.is_some();
-                            self.sel = None;
+                            self.select(None);
                             self.info(format!("Moved “{name}” to the trash. Press Save order to update the game."));
                         }
                         Err(e) => self.error(format!("Couldn't remove “{name}”: {e}")),
@@ -1413,6 +1703,15 @@ impl ModManagerApp {
                 Confirm::Quit => {
                     self.allow_quit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Confirm::SwitchProfile(name) => self.switch_profile(name),
+                Confirm::DeleteProfile(name) => {
+                    let dir = profiles::dir();
+                    match mods::remove_package(&profiles::path(&dir, &name)) {
+                        Ok(()) => self.info(format!("Moved the profile “{name}” to the trash.")),
+                        Err(e) => self.error(format!("Couldn't delete “{name}”: {e}")),
+                    }
+                    self.profiles = profiles::list(&dir);
                 }
             },
         }
@@ -1731,7 +2030,7 @@ impl eframe::App for ModManagerApp {
                             ui.label(RichText::new("Details").strong().color(TEXT_DIM));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.small_button("✕").on_hover_text("Close the details").clicked() {
-                                    self.sel = None;
+                                    self.select(None);
                                 }
                             });
                         });
@@ -1801,5 +2100,6 @@ impl eframe::App for ModManagerApp {
         self.app_update_window(&ctx);
         self.about_window(&ctx);
         self.confirm_window(&ctx);
+        self.profile_window(&ctx);
     }
 }

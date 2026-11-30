@@ -62,6 +62,9 @@ pub struct Config {
     /// Don't look for a newer MoonLantern when it starts.
     #[serde(default)]
     pub skip_app_update_check: bool,
+    /// Name of the profile (saved load order) the game's order belongs to.
+    #[serde(default)]
+    pub active_profile: String,
 }
 
 impl Config {
