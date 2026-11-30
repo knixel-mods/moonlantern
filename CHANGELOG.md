@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.1
+
+**Download:** `moonlantern-0.2.1-linux-x86_64.tar.gz`. If you already run 0.2.0, MoonLantern offers this update by itself when it starts.
+
+- **Runs on older Linux versions**: 0.2.0 only started on very new distros (it needed glibc 2.44), so it failed on older Bazzite, SteamOS and similar systems with a "GLIBC_2.44 not found" error. This version works on any distro with glibc 2.35 or newer (Ubuntu 22.04 and later, Fedora 36 and later, current Bazzite and SteamOS). Nothing else changed.
+
 ## v0.2.0
 
 **Download:** `moonlantern-0.2.0-linux-x86_64.tar.gz`. If you already have MoonLantern 0.1.0, it offers this update by itself when it starts (green ⬆ button).

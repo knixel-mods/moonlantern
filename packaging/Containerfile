@@ -1,0 +1,13 @@
+# Build environment for release downloads (used by make-release.sh).
+# An older distro keeps the program's glibc requirement low, so the download
+# runs on older Bazzite, SteamOS and other distros, not only the newest Fedora.
+FROM docker.io/library/ubuntu:22.04
+
+ARG RUST_VERSION
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential ca-certificates curl pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+  | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
