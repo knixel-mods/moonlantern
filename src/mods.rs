@@ -203,15 +203,42 @@ impl Library {
         }
     }
 
-    /// Move the active mod at `from` so it ends up before the item currently at `to` (`to` may equal len).
-    pub fn move_active(&mut self, from: usize, to: usize) {
-        if from >= self.active.len() {
+    /// Put these mods (active or not) together, in the given order, before the mod now at `at`
+    /// in the load order (`at` may equal len). Mods that aren't installed and aren't active are skipped.
+    pub fn place(&mut self, uuids: &[String], at: usize) {
+        let moving = |u: &str| uuids.iter().any(|x| x == u);
+        // The first mod at or after `at` that stays put; the group goes right before it.
+        let anchor = self.active.iter().skip(at).find(|m| !moving(&m.uuid)).map(|m| m.uuid.clone());
+        let mut group = Vec::new();
+        for u in uuids {
+            if group.iter().any(|g: &ModRef| &g.uuid == u) {
+                continue;
+            }
+            let r = match self.active_pos(u) {
+                Some(p) => Some(self.active[p].clone()),
+                None => self.find_installed(u).and_then(|m| m.meta.as_ref()).map(|m| m.module.clone()),
+            };
+            group.extend(r);
+        }
+        if group.is_empty() {
             return;
         }
-        let item = self.active.remove(from);
-        let to = if to > from { to - 1 } else { to }.min(self.active.len());
-        self.active.insert(to, item);
-        self.dirty = true;
+        let before: Vec<String> = self.active.iter().map(|m| m.uuid.clone()).collect();
+        self.active.retain(|m| !moving(&m.uuid));
+        let at = anchor.and_then(|a| self.active_pos(&a)).unwrap_or(self.active.len());
+        self.active.splice(at..at, group);
+        if self.active.iter().map(|m| &m.uuid).ne(before.iter()) {
+            self.dirty = true;
+        }
+    }
+
+    /// Turn these mods off (the ones that are active).
+    pub fn deactivate_uuids(&mut self, uuids: &[String]) {
+        let n = self.active.len();
+        self.active.retain(|m| !uuids.contains(&m.uuid));
+        if self.active.len() != n {
+            self.dirty = true;
+        }
     }
 
     pub fn deactivate_all(&mut self) {
@@ -658,9 +685,9 @@ mod tests {
     fn move_and_sort() {
         let mut lib = Library::default();
         lib.active = vec![r("a"), r("b"), r("c")];
-        lib.move_active(0, 3);
+        lib.place(&["a".into()], 3);
         assert_eq!(lib.active.iter().map(|m| m.uuid.as_str()).collect::<Vec<_>>(), ["b", "c", "a"]);
-        lib.move_active(2, 0);
+        lib.place(&["a".into()], 0);
         assert_eq!(lib.active.iter().map(|m| m.uuid.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
     }
 
@@ -701,6 +728,28 @@ mod tests {
     }
 
     #[test]
+    fn moves_several_mods_at_once() {
+        let mut lib = Library::default();
+        lib.active = ["a", "b", "c", "d", "e"].iter().map(|u| ModRef { uuid: u.to_string(), ..Default::default() }).collect();
+        let order = |l: &Library| l.active.iter().map(|m| m.uuid.as_str()).collect::<String>();
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        lib.place(&ids(&["b", "d"]), 0);
+        assert_eq!(order(&lib), "bdace");
+        assert!(lib.dirty);
+        lib.place(&ids(&["b", "d"]), 5); // to the bottom
+        assert_eq!(order(&lib), "acebd");
+        lib.place(&ids(&["a", "e"]), 4); // before "d", counted in the old order
+        assert_eq!(order(&lib), "cbaed");
+        lib.place(&ids(&["c", "x"]), 3); // "x" isn't installed or active: skipped
+        assert_eq!(order(&lib), "baced");
+        lib.dirty = false;
+        lib.place(&ids(&["a", "c"]), 1); // already in place
+        assert!(!lib.dirty);
+        lib.deactivate_uuids(&ids(&["a", "d", "x"]));
+        assert_eq!(order(&lib), "bce");
+    }
+
+    #[test]
     fn end_to_end() {
         let root = std::env::temp_dir().join("lantern-e2e");
         let data = root.join("data");
@@ -719,7 +768,7 @@ mod tests {
         assert_eq!(lib.activate_dependencies(), 1);
         assert_eq!(lib.active[0].name, "Shared Spell Library");
         assert_eq!(lib.total_issues(), 1); // only the missing mod remains
-        lib.move_active(0, lib.active.len());
+        lib.place(&[lib.active[0].uuid.clone()], lib.active.len());
         assert_eq!(lib.dep_issues(0)[0].1, DepIssue::LoadsLater);
         assert!(lib.sort_by_dependencies());
         assert_eq!(lib.active[0].name, "Shared Spell Library");

@@ -21,7 +21,7 @@ It finds your game on its own, shows your mods and their load order, and writes 
 ## What it does
 
 - **Finds the game**: Steam (normal, Flatpak, Snap), Heroic, Lutris and Bottles. It works with both the native Linux version and the Windows version through Proton, and uses whichever one the game actually runs as.
-- **Load order**: active mods on the left, in load order; installed but inactive mods on the right. Drag to reorder, double-click to turn a mod on or off.
+- **Load order**: active mods on the left, in load order; installed but inactive mods on the right. Drag to reorder, double-click to turn a mod on or off. Ctrl-click or Shift-click to select several mods and move them together.
 - **Requirements**: warns when a mod needs another mod that's missing, turned off or loaded below it, and can fix the order for you. Parts of the game itself (such as GustavX, CrossplayUI and PhotoMode) are recognised from your installed game, so they never show up as missing.
 - **Add mods**: `.pak` files, or `.zip`, `.7z` and `.rar` downloads with `.pak` files inside. Use the button or drop the files on the window. Only the `.pak` files are kept.
 - **One version per mod**: if a download contains several versions of the same mod, MoonLantern asks which one to keep.
