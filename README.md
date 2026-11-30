@@ -33,6 +33,8 @@ It finds your game on its own, shows your mods and their load order, and writes 
 - **Stays up to date**: checks for a new MoonLantern version when it starts, and updates itself with one click (the download is checked against its published fingerprint first). You can turn the check off in Settings.
 - **Fits any window**: buttons wrap and the lists stack in narrow windows.
 
+![The profile menu open: three profiles with the active one ticked, plus New, Rename and Delete](docs/screenshots/profiles.png)
+
 ![The Script Extender window: shows whether it's installed, with buttons to install, update or remove it, and the Steam launch option to copy](docs/screenshots/script-extender.png)
 
 ## Install
