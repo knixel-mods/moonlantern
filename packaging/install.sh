@@ -8,7 +8,23 @@ bin="${XDG_BIN_HOME:-$HOME/.local/bin}"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 
 install -Dm755 "$here/moonlantern" "$bin/moonlantern"
-install -Dm644 "$here/moonlantern.desktop" "$data/applications/moonlantern.desktop"
+# The menu entry names the program by its full path: desktops often don't have ~/.local/bin on
+# their PATH and then hide an entry whose program they can't find.
+mkdir -p "$data/applications"
+# Quoting per the desktop entry spec: \\ before " ` $ and \\\\ for a backslash.
+EXE="$bin/moonlantern" awk '
+/^Exec=/ {
+    e = ENVIRON["EXE"]; q = ""
+    for (i = 1; i <= length(e); i++) {
+        c = substr(e, i, 1)
+        if (c == "\\") q = q "\\\\\\\\"
+        else if (c == "\"" || c == "`" || c == "$") q = q "\\\\" c
+        else q = q c
+    }
+    print "Exec=\"" q "\""; next
+}
+{ print }' "$here/moonlantern.desktop" > "$data/applications/moonlantern.desktop"
+chmod 644 "$data/applications/moonlantern.desktop"
 for s in 16 24 32 48 64 128 256 512; do
     install -Dm644 "$here/icons/moonlantern-$s.png" "$data/icons/hicolor/${s}x${s}/apps/moonlantern.png"
 done

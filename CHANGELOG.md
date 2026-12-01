@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.2
+
+**Download:** `moonlantern-0.2.2-linux-x86_64.tar.gz`.
+
+- **App icon shows up after installing**: on many desktops (GNOME on Fedora among them) MoonLantern didn't appear in the app menu or app grid after running `./install.sh`, because the desktop couldn't find the program in `~/.local/bin`. The menu entry now points to the program's full location. **Installed with `./install.sh` before?** Run `./install.sh` from this version's folder once to fix your menu entry (the built-in updater only replaces the program, not the menu entry). Nothing else changed.
+
 ## v0.2.1
 
 **Download:** `moonlantern-0.2.1-linux-x86_64.tar.gz`. If you already run 0.2.0, MoonLantern offers this update by itself when it starts.
