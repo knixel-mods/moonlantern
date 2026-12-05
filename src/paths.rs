@@ -65,6 +65,9 @@ pub struct Config {
     /// Name of the profile (saved load order) the game's order belongs to.
     #[serde(default)]
     pub active_profile: String,
+    /// The MoonLantern version whose "What's new" was last shown (or that was first installed).
+    #[serde(default)]
+    pub last_seen_version: String,
 }
 
 impl Config {

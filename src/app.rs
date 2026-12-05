@@ -1,19 +1,23 @@
 //! The window: load order on the left, inactive mods in the middle, details on the right.
 
 use crate::lsx::{version_string, ModRef};
-use crate::mods::{self, DepIssue, Library};
+use crate::mods::{self, human_size, DepIssue, Library};
+use crate::pack;
 use crate::paths::{self, Config, Locations};
 use crate::profiles;
 use crate::se::{self, GameBuild, Release};
 use crate::selfupdate::{self, AppRelease};
+use crate::whatsnew;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 
 
 // MoonLantern brand: Moonlight #EADFB4 on Midnight #1F1B3F, with darker and lighter Midnight shades.
+/// Height of one mod row in the lists.
+const ROW_HEIGHT: f32 = 42.0;
 const MOON: Color32 = Color32::from_rgb(0xEA, 0xDF, 0xB4);
 const MIDNIGHT: Color32 = Color32::from_rgb(0x1F, 0x1B, 0x3F);
 const MOON_DIM: Color32 = Color32::from_rgb(0x4A, 0x43, 0x6E);
@@ -52,6 +56,8 @@ enum List {
 
 enum Confirm {
     Remove(PathBuf, String),
+    /// Moving to the trash failed (the reason): offer to delete for good.
+    DeleteForever(PathBuf, String, String),
     Reload,
     Quit,
     SwitchProfile(String),
@@ -70,18 +76,36 @@ struct ProfilePrompt {
     error: Option<String>,
 }
 
-/// Progress sent back by the background mod import.
+/// Progress sent back by a background job (adding mods, or packing/installing a multiplayer pack).
 enum ImportMsg {
-    /// Started on the file at this index, with this name.
-    Progress(usize, String),
-    Finished(mods::ImportResult),
+    /// Started on item `index` of `total`, with this name.
+    Progress(usize, usize, String),
+    Finished(JobDone),
+}
+
+enum JobDone {
+    Mods(mods::ImportResult),
+    PackRead(Result<PackPreview, String>),
+    PackExported(Result<PathBuf, String>),
+    PackInstalled(Result<(PackPreview, usize), String>),
 }
 
 struct ImportJob {
     rx: mpsc::Receiver<ImportMsg>,
+    title: &'static str,
     total: usize,
     index: usize,
     current: String,
+}
+
+/// A multiplayer pack that was read and checked, waiting for "Import as new profile".
+struct PackPreview {
+    path: PathBuf,
+    manifest: pack::Manifest,
+    items: Vec<pack::Item>,
+    /// The new profile's name.
+    name: String,
+    error: Option<String>,
 }
 
 /// Results of the background MoonLantern update check/install.
@@ -127,6 +151,8 @@ pub struct ModManagerApp {
     se_note: Option<(String, bool)>,
     hide_stray: bool,
     about_open: bool,
+    /// The "What's new" window is open with these releases.
+    whats_new: Vec<whatsnew::Release>,
     /// A newer MoonLantern, once found.
     app_update: Option<AppRelease>,
     app_update_job: Option<(&'static str, mpsc::Receiver<AppUpdateMsg>)>,
@@ -142,7 +168,20 @@ pub struct ModManagerApp {
     /// Saved profile names, read from the profiles folder.
     profiles: Vec<String>,
     profile_prompt: Option<ProfilePrompt>,
+    /// The "Export pack" window is open; the value is the "Load order + mod files" choice.
+    pack_export: Option<bool>,
+    pack_preview: Option<PackPreview>,
     logo: egui::TextureHandle,
+}
+
+/// How wide `add_contents` is when laid out on one unwrapped row. Drawn invisibly and disabled,
+/// so nothing shows and nothing can be clicked.
+fn natural_width(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) -> f32 {
+    let rect = Rect::from_min_size(ui.cursor().min, Vec2::new(f32::INFINITY, ui.available_height()));
+    let builder = egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)).sizing_pass().invisible();
+    let mut child = ui.new_child(builder);
+    add_contents(&mut child);
+    child.min_rect().width()
 }
 
 /// The horizontal MoonLantern lockup, scaled down once to twice its on-screen height for crisp edges.
@@ -191,14 +230,6 @@ fn open_path(target: &std::ffi::OsStr) -> bool {
     std::process::Command::new("xdg-open").arg(target).spawn().is_ok()
 }
 
-fn human_size(b: u64) -> String {
-    match b {
-        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
-        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
-        b => format!("{:.0} KB", (b as f64 / 1024.0).max(1.0)),
-    }
-}
-
 fn matches(search: &str, m: &ModRef, author: &str) -> bool {
     let s = search.trim().to_lowercase();
     s.is_empty()
@@ -210,6 +241,8 @@ fn matches(search: &str, m: &ModRef, author: &str) -> bool {
 impl ModManagerApp {
     pub fn new(cc: &eframe::CreationContext, screenshot: Option<PathBuf>, data_override: Option<PathBuf>) -> Self {
         style(&cc.egui_ctx);
+        // Read before loading: no settings file yet means a fresh install, which gets no "What's new".
+        let fresh_install = !paths::config_dir().join("config.json").exists();
         let cfg = Config::load();
         let locs = Locations::resolve(&cfg, data_override.as_ref());
         let lib = Library::scan(&locs);
@@ -234,6 +267,7 @@ impl ModManagerApp {
             se_note: None,
             hide_stray: false,
             about_open: false,
+            whats_new: Vec::new(),
             app_update: None,
             app_update_job: None,
             app_update_note: None,
@@ -244,9 +278,18 @@ impl ModManagerApp {
             import_queue: Vec::new(),
             profiles: Vec::new(),
             profile_prompt: None,
+            pack_export: None,
+            pack_preview: None,
             logo: load_logo(&cc.egui_ctx),
         };
         app.sync_profiles();
+        if app.shot.is_none() && app.cfg.last_seen_version != selfupdate::CURRENT {
+            if !fresh_install {
+                app.whats_new = whatsnew::since(&app.cfg.last_seen_version);
+            }
+            app.cfg.last_seen_version = selfupdate::CURRENT.to_string();
+            let _ = app.cfg.save();
+        }
         if app.shot.is_none() && !app.cfg.skip_app_update_check {
             app.app_update_check(&cc.egui_ctx, false);
         }
@@ -468,22 +511,39 @@ impl ModManagerApp {
         if files.is_empty() {
             return;
         }
-        if self.import_job.is_some() {
+        if self.import_job.is_some() || self.pack_preview.is_some() {
             self.import_queue.extend(files);
             return;
         }
-        let (tx, rx) = mpsc::channel();
+        // A multiplayer pack opens its own import window; anything else waits until that's done.
+        if let Some(i) = files.iter().position(|p| pack::is_pack(p)) {
+            let mut files = files;
+            let pack = files.remove(i);
+            self.import_queue.extend(files);
+            self.read_pack(ctx, pack);
+            return;
+        }
         let total = files.len();
+        self.start_job(ctx, "Adding mods…", move |progress| {
+            JobDone::Mods(mods::import_files_with_progress(&files, &dir, |i, name| progress(i, total, name)))
+        });
+    }
+
+    /// Run `work` on a background thread; the progress window shows while it runs.
+    fn start_job(&mut self, ctx: &egui::Context, title: &'static str, work: impl FnOnce(&mut dyn FnMut(usize, usize, &str)) -> JobDone + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = mods::import_files_with_progress(&files, &dir, |i, name| {
-                let _ = tx.send(ImportMsg::Progress(i, name.to_string()));
-                ctx.request_repaint();
-            });
-            let _ = tx.send(ImportMsg::Finished(result));
+            let (ptx, pctx) = (tx.clone(), ctx.clone());
+            let mut progress = move |i: usize, total: usize, name: &str| {
+                let _ = ptx.send(ImportMsg::Progress(i, total, name.to_string()));
+                pctx.request_repaint();
+            };
+            let done = work(&mut progress);
+            let _ = tx.send(ImportMsg::Finished(done));
             ctx.request_repaint();
         });
-        self.import_job = Some(ImportJob { rx, total, index: 0, current: String::new() });
+        self.import_job = Some(ImportJob { rx, title, total: 0, index: 0, current: String::new() });
     }
 
     fn poll_import(&mut self, ctx: &egui::Context) {
@@ -491,16 +551,25 @@ impl ModManagerApp {
         let mut finished = None;
         while let Ok(msg) = job.rx.try_recv() {
             match msg {
-                ImportMsg::Progress(i, name) => {
+                ImportMsg::Progress(i, total, name) => {
                     job.index = i;
+                    job.total = total;
                     job.current = name;
                 }
-                ImportMsg::Finished(result) => finished = Some(result),
+                ImportMsg::Finished(done) => finished = Some(done),
             }
         }
-        if let Some(result) = finished {
-            self.import_job = None;
-            self.finish_import(result);
+        let Some(done) = finished else { return };
+        self.import_job = None;
+        match done {
+            JobDone::Mods(result) => self.finish_import(result),
+            JobDone::PackRead(Ok(preview)) => self.pack_preview = Some(preview),
+            JobDone::PackRead(Err(e)) => self.error(format!("Couldn't open that pack: {e}")),
+            JobDone::PackExported(Ok(path)) => self.info(format!("Pack saved to {}. Send it to your co-op group; they import it from 👥 Multiplayer.", path.display())),
+            JobDone::PackExported(Err(e)) => self.error(format!("Couldn't export the pack: {e}")),
+            JobDone::PackInstalled(result) => self.finish_pack_install(result),
+        }
+        if self.pack_preview.is_none() {
             let next = std::mem::take(&mut self.import_queue);
             self.add_mods(ctx, next);
         }
@@ -512,7 +581,7 @@ impl ModManagerApp {
             ui.set_width(420.0);
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(22.0).color(MOON));
-                ui.label(RichText::new("Adding mods…").size(17.0).strong().color(MOON));
+                ui.label(RichText::new(job.title).size(17.0).strong().color(MOON));
             });
             ui.add_space(8.0);
             let shown = (job.index + 1).min(job.total);
@@ -526,7 +595,9 @@ impl ModManagerApp {
             if !self.import_queue.is_empty() {
                 ui.label(RichText::new(format!("{} more waiting", self.import_queue.len())).small().color(TEXT_DIM));
             }
-            ui.label(RichText::new("Big .rar and .7z files can take a few seconds each.").small().color(TEXT_DIM));
+            if job.title == "Adding mods…" {
+                ui.label(RichText::new("Big .rar and .7z files can take a few seconds each.").small().color(TEXT_DIM));
+            }
         });
     }
 
@@ -568,6 +639,266 @@ impl ModManagerApp {
         }
     }
 
+    // ───────────────────────────── Multiplayer packs ─────────────────────────────
+
+    fn multiplayer_menu(&mut self, ui: &mut egui::Ui) {
+        let ready = self.locs.mods_dir().is_some();
+        ui.menu_button("👥  Multiplayer", |ui| {
+            if ui.add_enabled(ready, egui::Button::new("Export pack…"))
+                .on_hover_text("Save your active mods, their exact versions and the load order as one file for your co-op group")
+                .clicked()
+            {
+                ui.close();
+                self.pack_export = Some(true);
+            }
+            if ui.add_enabled(ready, egui::Button::new("Import pack…"))
+                .on_hover_text("Install a pack someone sent you as a new profile: a MoonLantern pack or a BG3 Mod Manager zip (you can also drop it on this window)")
+                .clicked()
+            {
+                ui.close();
+                if let Some(p) = rfd::FileDialog::new().add_filter("MoonLantern pack", &["zip"]).set_title("Import multiplayer pack").pick_file() {
+                    self.add_mods(ui.ctx(), vec![p]);
+                }
+            }
+        })
+        .response
+        .on_hover_text("Share your exact mod setup with your co-op group");
+    }
+
+    /// Read and check a pack in the background, then show what importing it would change.
+    fn read_pack(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let locs = self.locs.clone();
+        let dir = profiles::dir();
+        self.start_job(ctx, "Checking pack…", move |progress| {
+            JobDone::PackRead(pack::read_manifest(&path, &mut *progress).map(|manifest| {
+                let items = pack::plan(&manifest, &Library::scan(&locs), progress);
+                let name = profiles::unique_name(&dir, &manifest.name);
+                PackPreview { path, manifest, items, name, error: None }
+            }))
+        });
+    }
+
+    fn pack_export_window(&mut self, ctx: &egui::Context) {
+        let Some(mut include) = self.pack_export else { return };
+        let overrides = self.lib.overrides();
+        let installed: Vec<&mods::InstalledMod> = self
+            .lib
+            .active
+            .iter()
+            .filter_map(|a| self.lib.find_installed(&a.uuid))
+            .chain(overrides.iter().map(|&i| &self.lib.installed[i]))
+            .collect();
+        let size: u64 = installed.iter().map(|m| m.size).sum();
+        let not_installed = self.lib.active.len() + overrides.len() - installed.len();
+        let mut answer = None;
+        egui::Window::new("Export multiplayer pack")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(format!(
+                    "Packs the {} active mods in load order{}, with their exact versions, so your co-op group can import the same setup.",
+                    self.lib.active.len(),
+                    if overrides.is_empty() { String::new() } else { format!(" and {} always-loaded package(s)", overrides.len()) }
+                ));
+                if self.lib.dirty {
+                    ui.label(RichText::new("It uses the order shown, including changes you haven't saved.").small().color(TEXT_DIM));
+                }
+                if not_installed > 0 {
+                    ui.label(RichText::new(format!("{not_installed} mod(s) in the order aren't installed. Install them or turn them off first.")).color(RED));
+                }
+                ui.label(RichText::new("Friends on Windows can load it in BG3 Mod Manager too: File → Import Order & Mods from Archive (not Import Mod…). Only MoonLantern checks the exact versions.").small().color(TEXT_DIM));
+                ui.add_space(6.0);
+                ui.radio_value(&mut include, true, format!("Load order + mod files ({})", human_size(size)));
+                ui.radio_value(&mut include, false, "Load order only (small; friends need the same mods already)");
+                ui.label(
+                    RichText::new(if include {
+                        "Share packs only with your co-op group. Mods belong to their authors; check each mod's permissions."
+                    } else {
+                        "Only the list goes in the pack. The others download the mods themselves; importing checks that their versions match."
+                    })
+                    .small()
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(not_installed == 0, egui::Button::new(RichText::new("Export…").color(MIDNIGHT)).fill(MOON)).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            None => self.pack_export = Some(include),
+            Some(false) => self.pack_export = None,
+            Some(true) => {
+                self.pack_export = None;
+                let name = if self.cfg.active_profile.is_empty() { "My mods".to_string() } else { self.cfg.active_profile.clone() };
+                let Some(path) = rfd::FileDialog::new()
+                    .add_filter("MoonLantern pack", &["zip"])
+                    .set_file_name(pack::file_name(&name))
+                    .set_title("Export multiplayer pack")
+                    .save_file()
+                else {
+                    return;
+                };
+                // Pack exactly the order shown, read from a fresh scan on the background thread.
+                let (locs, order) = (self.locs.clone(), self.lib.active.clone());
+                // Even without the files, every mod is read once to fingerprint its exact version.
+                let title = if include { "Packing mods…" } else { "Checking mod versions…" };
+                self.start_job(ctx, title, move |progress| {
+                    let mut lib = Library::scan(&locs);
+                    lib.active = order;
+                    JobDone::PackExported(pack::export(&lib, &name, include, &path, progress).map(|()| path))
+                });
+            }
+        }
+    }
+
+    fn pack_preview_window(&mut self, ctx: &egui::Context) {
+        let Some(mut p) = self.pack_preview.take() else { return };
+        let count = |f: &dyn Fn(&pack::Status) -> bool| p.items.iter().filter(|i| f(&i.status)).count();
+        let (new, same) = (count(&|s| *s == pack::Status::New), count(&|s| *s == pack::Status::Same));
+        let list = |ui: &mut egui::Ui, f: &dyn Fn(&pack::Status) -> bool, color: Color32| {
+            for i in p.items.iter().filter(|i| f(&i.status)) {
+                ui.label(RichText::new(format!("   • {}  ({})", i.name, i.file)).small().color(color));
+                // Name the installed files that go to the trash: they may be named differently.
+                if let pack::Status::Replace(old) = &i.status {
+                    let names: Vec<String> = old.iter().map(|o| o.file_name().map_or_else(|| o.display().to_string(), |n| n.to_string_lossy().into_owned())).collect();
+                    ui.label(RichText::new(format!("        replaces your {}", names.join(", "))).small().color(TEXT_DIM));
+                }
+            }
+        };
+        let replace = |s: &pack::Status| matches!(s, pack::Status::Replace(_));
+        let missing = |s: &pack::Status| *s == pack::Status::Missing;
+        let different = |s: &pack::Status| *s == pack::Status::Different;
+        let needs_se = p.manifest.needs_script_extender && self.locs.script_extender_installed() == Some(false);
+        let mut answer = None;
+        egui::Window::new("Import multiplayer pack")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(480.0);
+                let m = &p.manifest;
+                ui.label(RichText::new(if m.name.is_empty() { "Multiplayer pack" } else { &m.name }).size(17.0).strong().color(MOON));
+                ui.label(RichText::new(format!(
+                    "{} mods in load order{}. Made with {}.",
+                    m.mods.len(),
+                    if m.files.is_empty() { String::new() } else { format!(", {} other package file(s)", m.files.len()) },
+                    m.made_with
+                )).small().color(TEXT_DIM));
+                if !m.includes_files {
+                    ui.label(RichText::new("This pack has only the mod list, not the files.").small().color(AMBER));
+                }
+                if m.from_bg3mm() {
+                    ui.label(RichText::new("BG3 Mod Manager doesn't export always-loaded mods (overrides). If the sender uses any, ask them to send those files separately.").small().color(AMBER));
+                }
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    if new > 0 {
+                        ui.label(format!("{new} will be installed."));
+                    }
+                    if same > 0 {
+                        ui.label(format!("{same} already installed with the same version."));
+                    }
+                    if count(&replace) > 0 {
+                        ui.label(RichText::new(format!("{} have a different version installed. The pack's version replaces it (the old file goes to the trash), and your other profiles will use it too:", count(&replace))).color(AMBER));
+                        list(ui, &replace, AMBER);
+                    }
+                    if count(&different) > 0 {
+                        ui.label(RichText::new(format!("{} have a different version installed. Get the version your group uses to match exactly:", count(&different))).color(AMBER));
+                        list(ui, &different, AMBER);
+                    }
+                    if count(&missing) > 0 {
+                        ui.label(RichText::new(format!("{} aren't installed and aren't in the pack. Download them, then import again:", count(&missing))).color(RED));
+                        list(ui, &missing, RED);
+                    }
+                });
+                if needs_se {
+                    ui.label(RichText::new("Some of these mods need Script Extender, which isn't installed. Install it from the Script Extender button.").color(AMBER));
+                }
+                ui.add_space(8.0);
+                ui.label("New profile name:");
+                ui.text_edit_singleline(&mut p.name);
+                if let Some(e) = &p.error {
+                    ui.label(RichText::new(e).color(RED));
+                }
+                if self.lib.dirty {
+                    ui.label(RichText::new("The changes you haven't saved will be lost.").small().color(AMBER));
+                }
+                ui.label(RichText::new("The new profile becomes active and its order is saved to the game (the old order is backed up).").small().color(TEXT_DIM));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Import as new profile").color(MIDNIGHT)).fill(MOON)).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            None => self.pack_preview = Some(p),
+            Some(false) => {
+                let next = std::mem::take(&mut self.import_queue);
+                self.add_mods(ctx, next);
+            }
+            Some(true) => {
+                let Some(dir) = self.locs.mods_dir() else {
+                    self.error("Choose the game's data folder in Settings first.");
+                    return;
+                };
+                match profiles::validate_name(&profiles::dir(), &p.name, None) {
+                    Err(e) => {
+                        p.error = Some(e);
+                        self.pack_preview = Some(p);
+                    }
+                    Ok(name) => {
+                        p.name = name;
+                        self.start_job(ctx, "Installing pack…", move |progress| {
+                            JobDone::PackInstalled(pack::install(&p.path, &p.manifest, &p.items, &dir, progress).map(|n| (p, n)))
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pack's files are in place: make its profile and apply it like any profile switch.
+    fn finish_pack_install(&mut self, result: Result<(PackPreview, usize), String>) {
+        let (p, installed) = match result {
+            Ok(r) => r,
+            Err(e) => {
+                self.lib = Library::scan(&self.locs);
+                self.error(format!("Couldn't import the pack: {e}"));
+                return;
+            }
+        };
+        let kept = std::mem::take(&mut self.lib.active);
+        self.lib = Library::scan(&self.locs);
+        self.lib.active = p.manifest.order();
+        let dir = profiles::dir();
+        if let Err(e) = profiles::write(&dir, &p.name, &self.lib) {
+            self.lib.active = kept;
+            self.error(format!("Installed {installed} package(s), but couldn't make the profile “{}”: {e}", p.name));
+            return;
+        }
+        self.profiles = profiles::list(&dir);
+        self.switch_profile(p.name.clone());
+        if matches!(&self.status, Some((_, false))) {
+            let different = p.items.iter().filter(|i| i.status == pack::Status::Different).count();
+            self.info(format!(
+                "Imported the pack as “{}”: {installed} package(s) installed, order saved to the game.{}",
+                p.name,
+                if different > 0 { format!(" {different} mod(s) are a different version than the pack's.") } else { String::new() }
+            ));
+        }
+    }
+
     fn launch(&mut self) {
         if self.lib.dirty && !self.save() {
             return;
@@ -584,8 +915,14 @@ impl ModManagerApp {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         // Wide: one row. Medium: actions wrap onto a second row. Narrow: everything wraps under the logo.
+        // The choice uses the buttons' measured widths, so adding or relabelling a button can't make them overlap.
         let width = ui.available_width();
-        let (one_row, main_on_top) = (width >= 1150.0, width >= 700.0);
+        let gap = ui.spacing().item_spacing.x;
+        let logo = natural_width(ui, |ui| self.top_logo(ui));
+        let actions = natural_width(ui, |ui| self.top_actions(ui));
+        let main = natural_width(ui, |ui| self.top_main_buttons(ui, false));
+        let main_on_top = logo + gap + main <= width;
+        let one_row = logo + 18.0 + gap + actions + gap + main <= width;
         ui.horizontal(|ui| {
             self.top_logo(ui);
             if one_row {
@@ -609,7 +946,7 @@ impl ModManagerApp {
         ui.add_space(6.0);
     }
 
-    fn top_logo(&mut self, ui: &mut egui::Ui) {
+    fn top_logo(&self, ui: &mut egui::Ui) {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             // Horizontal lockup, Moonlight on Midnight; 164 px wide keeps it above the 160 px minimum.
@@ -645,7 +982,7 @@ impl ModManagerApp {
             }
         }
         ui.menu_button("📋  Orders", |ui| {
-            if ui.button("Save this order to a file…").clicked() {
+            if ui.button("Save this order to a file…").on_hover_text("Keep a copy of this order, e.g. before trying something new. To share with friends, use 👥 Multiplayer → Export pack…").clicked() {
                 ui.close();
                 if let Some(p) = rfd::FileDialog::new().add_filter("Load order", &["json"]).set_file_name("my-load-order.json").save_file() {
                     match self.lib.export_order(&p) {
@@ -654,7 +991,7 @@ impl ModManagerApp {
                     }
                 }
             }
-            if ui.button("Load an order from a file…").clicked() {
+            if ui.button("Load an order from a file…").on_hover_text("A MoonLantern or BG3 Mod Manager order (.json), or the game's modsettings.lsx").clicked() {
                 ui.close();
                 if let Some(p) = rfd::FileDialog::new().add_filter("Load order", &["json", "lsx"]).pick_file() {
                     match self.lib.import_order(&p) {
@@ -678,6 +1015,7 @@ impl ModManagerApp {
                 open_path(d.as_os_str());
             }
         });
+        self.multiplayer_menu(ui);
         if ui.add_enabled(self.locs.mods_dir().is_some(), egui::Button::new("📂  Mods folder")).clicked() {
             if let Some(d) = self.locs.mods_dir() {
                 let _ = std::fs::create_dir_all(&d);
@@ -853,7 +1191,7 @@ impl ModManagerApp {
         missing: bool,
     ) -> egui::Response {
         let w = ui.available_width();
-        let (_, rect) = ui.allocate_space(Vec2::new(w, 42.0));
+        let (_, rect) = ui.allocate_space(Vec2::new(w, ROW_HEIGHT));
         let resp = ui.interact(rect, id, Sense::click_and_drag());
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
@@ -1036,6 +1374,64 @@ impl ModManagerApp {
         }
     }
 
+    /// Packages without mod info: they're always loaded and have no place in the order.
+    /// Pinned below the inactive list, so a long list of inactive mods can't push them out of view.
+    /// Returns false when the column is too short to pin them; the caller then lists them inline.
+    fn always_loaded_pinned(&mut self, ui: &mut egui::Ui) -> bool {
+        let n = self.lib.overrides().len();
+        if n == 0 {
+            return true;
+        }
+        let available = ui.available_height();
+        if available < 220.0 {
+            return false;
+        }
+        // Panels size themselves from the previous frame, so give it its height up front:
+        // room for every row, but at most 40% of the column.
+        let (margin, header) = (8.0, ui.spacing().interact_size.y + 6.0);
+        let rows = (n as f32 * (ROW_HEIGHT + 4.0)).min(available * 0.4 - margin - header);
+        let height = margin + header + rows;
+        egui::Panel::bottom("always_loaded")
+            .resizable(false)
+            .size_range(height..=height)
+            .frame(egui::Frame::new().inner_margin(egui::Margin { top: margin as i8, ..Default::default() }))
+            .show(ui, |ui| self.always_loaded(ui, Some(rows)));
+        true
+    }
+
+    /// The "Always loaded" heading and rows; with `scroll_height`, the rows scroll within that height.
+    fn always_loaded(&mut self, ui: &mut egui::Ui, scroll_height: Option<f32>) {
+        let overrides = self.lib.overrides();
+        if overrides.is_empty() {
+            return;
+        }
+        ui.label(RichText::new(format!("Always loaded ({})", overrides.len())).strong())
+            .on_hover_text("These packages have no mod info. They replace game files directly and don't need a place in the order.");
+        ui.add_space(2.0);
+        let rows = |ui: &mut egui::Ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for i in overrides {
+                let m = &self.lib.installed[i];
+                let sub = match &m.error {
+                    Some(e) => format!("Can't read: {e}"),
+                    None => format!("Replaces game files  ·  {}", human_size(m.size)),
+                };
+                let selected = self.sel == Some(Sel::File(m.file.clone()));
+                let resp = Self::row(ui, egui::Id::unique(("ovr", &m.file)), None, &m.file_name, &sub, selected, &[], m.error.is_some());
+                if resp.clicked() {
+                    let f = m.file.clone();
+                    self.select(Some(Sel::File(f)));
+                }
+            }
+        };
+        match scroll_height {
+            Some(h) => {
+                egui::ScrollArea::vertical().id_salt("always_loaded").max_height(h).auto_shrink([false, true]).show(ui, rows);
+            }
+            None => rows(ui),
+        }
+    }
+
     fn inactive_list(&mut self, ui: &mut egui::Ui) {
         let inactive = self.lib.inactive();
         Self::list_header(ui, "Installed, not active", inactive.len(), &mut self.search_inactive);
@@ -1053,6 +1449,8 @@ impl ModManagerApp {
                 }
             }
         });
+
+        let pinned = self.always_loaded_pinned(ui);
 
         let drag = egui::DragAndDrop::payload::<Drag>(ui.ctx());
         let frame_rect = ui.available_rect_before_wrap();
@@ -1095,24 +1493,9 @@ impl ModManagerApp {
                 }
             }
 
-            let overrides = self.lib.overrides();
-            if !overrides.is_empty() {
+            if !pinned {
                 ui.add_space(10.0);
-                ui.label(RichText::new(format!("Always loaded ({})", overrides.len())).strong())
-                    .on_hover_text("These packages have no mod info. They replace game files directly and don't need a place in the order.");
-                for &i in &overrides {
-                    let m = &self.lib.installed[i];
-                    let sub = match &m.error {
-                        Some(e) => format!("Can't read: {e}"),
-                        None => format!("Replaces game files  ·  {}", human_size(m.size)),
-                    };
-                    let selected = self.sel == Some(Sel::File(m.file.clone()));
-                    let resp = Self::row(ui, egui::Id::unique(("ovr", &m.file)), None, &m.file_name, &sub, selected, &[], m.error.is_some());
-                    if resp.clicked() {
-                        let f = m.file.clone();
-                        actions.push(Box::new(move |s| s.select(Some(Sel::File(f)))));
-                    }
-                }
+                self.always_loaded(ui, None);
             }
             ui.add_space(40.0);
         });
@@ -1315,6 +1698,7 @@ impl ModManagerApp {
                 "• Double-click a mod to turn it on or off, or drag it between the lists and up and down.",
                 "• Ctrl-click or Shift-click to select several mods, then drag them or use the buttons.",
                 "• Press Save order to write it to the game. The old order is backed up first.",
+                "• 👥 Multiplayer packs hold your mods, their exact versions and the load order, so a co-op group can match it. Importing one makes a new profile.",
                 "• 👤 Profiles are named load orders. Pick one to apply it to the game; Save order updates the active one.",
                 "• SE means the mod needs Script Extender. ⚠ means a requirement is missing or below it.",
                 "• Larian's launcher warns about a “data mismatch” when mods or the Script Extender are installed. That's expected and harmless.",
@@ -1587,6 +1971,56 @@ impl ModManagerApp {
         }
     }
 
+    /// After an update (or from About): what changed, so people who updated with the button see it too.
+    fn whats_new_window(&mut self, ctx: &egui::Context) {
+        if self.whats_new.is_empty() {
+            return;
+        }
+        let mut close = false;
+        let title = format!("What's new in MoonLantern {}", self.whats_new[0].version);
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    let several = self.whats_new.len() > 1;
+                    for r in &self.whats_new {
+                        if several {
+                            ui.label(RichText::new(format!("Version {}", r.version)).strong().color(MOON));
+                        }
+                        for e in &r.entries {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.label("•  ");
+                                if !e.title.is_empty() {
+                                    ui.label(RichText::new(format!("{}: ", e.title)).strong());
+                                }
+                                ui.label(&e.text);
+                            });
+                            ui.add_space(4.0);
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("OK").color(MIDNIGHT)).fill(MOON)).clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        close = true;
+                    }
+                    if ui.button("Full changelog").on_hover_text("Opens the releases on GitHub").clicked() {
+                        open_path(concat!(env!("CARGO_PKG_REPOSITORY"), "/releases").as_ref());
+                    }
+                });
+            });
+        if close {
+            self.whats_new.clear();
+        }
+    }
+
     fn about_window(&mut self, ctx: &egui::Context) {
         if !self.about_open {
             return;
@@ -1627,6 +2061,9 @@ impl ModManagerApp {
                     if ui.button("Source code").on_hover_text(env!("CARGO_PKG_REPOSITORY")).clicked() {
                         open_path(env!("CARGO_PKG_REPOSITORY").as_ref());
                     }
+                    if ui.button("What's new").on_hover_text("The changes in this version").clicked() {
+                        self.whats_new = whatsnew::current();
+                    }
                     if ui.button("Report a problem").on_hover_text("Opens the issue tracker on GitHub").clicked() {
                         open_path(concat!(env!("CARGO_PKG_REPOSITORY"), "/issues").as_ref());
                     }
@@ -1653,10 +2090,27 @@ impl ModManagerApp {
         self.about_open = open;
     }
 
+    /// A mod's file is gone: rescan, keeping the edited order minus that mod.
+    fn mod_removed(&mut self, path: &Path, message: String) {
+        let uuid = self.lib.installed.iter().find(|m| m.file == path).and_then(|m| m.uuid()).map(str::to_string);
+        let was_dirty = self.lib.dirty;
+        let active = std::mem::take(&mut self.lib.active);
+        self.lib = Library::scan(&self.locs);
+        self.lib.active = active.into_iter().filter(|a| Some(&a.uuid) != uuid.as_ref()).collect();
+        self.lib.dirty = was_dirty || uuid.is_some();
+        self.select(None);
+        self.info(message);
+    }
+
     fn confirm_window(&mut self, ctx: &egui::Context) {
         let Some(c) = self.confirm.take() else { return };
         let (title, text, yes) = match &c {
             Confirm::Remove(_, name) => ("Remove mod", format!("Move “{name}” to the trash? You can restore it from the trash later."), "Move to trash"),
+            Confirm::DeleteForever(_, name, why) => (
+                "Can't use the trash",
+                format!("Couldn't move “{name}” to the trash: {why}.\n\nDelete it permanently instead? This can't be undone."),
+                "Delete permanently",
+            ),
             Confirm::Reload => ("Unsaved changes", "Reload and lose the changes you haven't saved?".to_string(), "Reload"),
             Confirm::Quit => ("Unsaved changes", "Quit without saving the new order?".to_string(), "Quit without saving"),
             Confirm::SwitchProfile(name) => ("Unsaved changes", format!("Switch to “{name}” and lose the changes you haven't saved?"), "Switch without saving"),
@@ -1683,22 +2137,14 @@ impl ModManagerApp {
             None => self.confirm = Some(c),
             Some(false) => {}
             Some(true) => match c {
-                Confirm::Remove(path, name) => {
-                    match mods::remove_package(&path) {
-                        Ok(()) => {
-                            let uuid = self.lib.installed.iter().find(|m| m.file == path).and_then(|m| m.uuid()).map(str::to_string);
-                            let was_dirty = self.lib.dirty;
-                            let active = std::mem::take(&mut self.lib.active);
-                            self.lib = Library::scan(&self.locs);
-                            // keep the edited order, minus the removed mod
-                            self.lib.active = active.into_iter().filter(|a| Some(&a.uuid) != uuid.as_ref()).collect();
-                            self.lib.dirty = was_dirty || uuid.is_some();
-                            self.select(None);
-                            self.info(format!("Moved “{name}” to the trash. Press Save order to update the game."));
-                        }
-                        Err(e) => self.error(format!("Couldn't remove “{name}”: {e}")),
-                    }
-                }
+                Confirm::Remove(path, name) => match mods::move_to_trash(&path) {
+                    Ok(()) => self.mod_removed(&path, format!("Moved “{name}” to the trash. Press Save order to update the game.")),
+                    Err(why) => self.confirm = Some(Confirm::DeleteForever(path, name, why)),
+                },
+                Confirm::DeleteForever(path, name, _) => match std::fs::remove_file(&path) {
+                    Ok(()) => self.mod_removed(&path, format!("Deleted “{name}”. Press Save order to update the game.")),
+                    Err(e) => self.error(format!("Couldn't delete “{name}”: {e}")),
+                },
                 Confirm::Reload => self.reload(),
                 Confirm::Quit => {
                     self.allow_quit = true;
@@ -1707,7 +2153,7 @@ impl ModManagerApp {
                 Confirm::SwitchProfile(name) => self.switch_profile(name),
                 Confirm::DeleteProfile(name) => {
                     let dir = profiles::dir();
-                    match mods::remove_package(&profiles::path(&dir, &name)) {
+                    match mods::move_to_trash(&profiles::path(&dir, &name)) {
                         Ok(()) => self.info(format!("Moved the profile “{name}” to the trash.")),
                         Err(e) => self.error(format!("Couldn't delete “{name}”: {e}")),
                     }
@@ -1954,10 +2400,11 @@ impl eframe::App for ModManagerApp {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) && self.locs.data_dir.is_some() {
             self.save();
         }
-        // Don't quit halfway through copying a mod.
-        if ctx.input(|i| i.viewport().close_requested()) && self.import_job.is_some() {
+        // Don't quit halfway through copying a mod or writing a pack.
+        if let Some(job) = self.import_job.as_ref().filter(|_| ctx.input(|i| i.viewport().close_requested())) {
+            let what = job.title.trim_end_matches('…').to_lowercase();
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.info("Still adding mods. Close MoonLantern again once that has finished.");
+            self.info(format!("Still {what}. Close MoonLantern again once that has finished."));
         } else if ctx.input(|i| i.viewport().close_requested()) && self.lib.dirty && !self.allow_quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm = Some(Confirm::Quit);
@@ -2088,7 +2535,7 @@ impl eframe::App for ModManagerApp {
                 None => "Choose the game's data folder in Settings before adding mods".into(),
             };
             painter.text(screen.center() - Vec2::new(0.0, 12.0), egui::Align2::CENTER_CENTER, text, FontId::proportional(22.0), MOON);
-            painter.text(screen.center() + Vec2::new(0.0, 18.0), egui::Align2::CENTER_CENTER, ".pak files, or .zip, .7z or .rar archives with .pak files inside", FontId::proportional(14.0), TEXT_DIM);
+            painter.text(screen.center() + Vec2::new(0.0, 18.0), egui::Align2::CENTER_CENTER, ".pak files, .zip, .7z or .rar archives with .pak files inside, or a multiplayer pack", FontId::proportional(14.0), TEXT_DIM);
         }
 
         self.se_poll();
@@ -2099,7 +2546,10 @@ impl eframe::App for ModManagerApp {
         self.app_update_poll();
         self.app_update_window(&ctx);
         self.about_window(&ctx);
+        self.whats_new_window(&ctx);
         self.confirm_window(&ctx);
         self.profile_window(&ctx);
+        self.pack_export_window(&ctx);
+        self.pack_preview_window(&ctx);
     }
 }

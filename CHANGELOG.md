@@ -1,41 +1,46 @@
 # Changelog
 
+## v0.3.0
+
+**Download:** `moonlantern-0.3.0-linux-x86_64.tar.gz`. MoonLantern 0.2.1 and newer offer this update by themselves.
+
+- **Multiplayer packs**: share your mods, their exact versions and the load order with your co-op group in one file, with or without the mod files. Importing checks every file and makes a new profile.
+- **Works with BG3 Mod Manager**: friends on Windows can import your packs, and you can import theirs.
+- **What's new**: after an update, MoonLantern shows what changed. Find it again under About.
+- **Always-loaded mods** now have their own section, so a long list can't hide them.
+- **Top buttons** no longer overlap in small windows.
+- **Safer removing**: when the trash isn't available, MoonLantern asks before deleting a mod for good.
+
 ## v0.2.2
 
 **Download:** `moonlantern-0.2.2-linux-x86_64.tar.gz`.
 
-- **App icon shows up after installing**: on many desktops (GNOME on Fedora among them) MoonLantern didn't appear in the app menu or app grid after running `./install.sh`, because the desktop couldn't find the program in `~/.local/bin`. The menu entry now points to the program's full location. **Installed with `./install.sh` before?** Run `./install.sh` from this version's folder once to fix your menu entry (the built-in updater only replaces the program, not the menu entry). Nothing else changed.
+- **App icon** now shows in the app menu after installing. Installed with `./install.sh` before? Run it once more from this version's folder.
 
 ## v0.2.1
 
-**Download:** `moonlantern-0.2.1-linux-x86_64.tar.gz`. If you already run 0.2.0, MoonLantern offers this update by itself when it starts.
+**Download:** `moonlantern-0.2.1-linux-x86_64.tar.gz`. MoonLantern 0.2.0 offers this update by itself.
 
-- **Runs on older Linux versions**: 0.2.0 only started on very new distros (it needed glibc 2.44), so it failed on older Bazzite, SteamOS and similar systems with a "GLIBC_2.44 not found" error. This version works on any distro with glibc 2.35 or newer (Ubuntu 22.04 and later, Fedora 36 and later, current Bazzite and SteamOS). Nothing else changed.
+- **Runs on older distros**: fixes the "GLIBC_2.44 not found" error on Bazzite, SteamOS and others. Needs glibc 2.35 or newer (Ubuntu 22.04+, Fedora 36+).
 
 ## v0.2.0
 
-**Download:** `moonlantern-0.2.0-linux-x86_64.tar.gz`. If you already have MoonLantern 0.1.0, it offers this update by itself when it starts (green ⬆ button).
+**Download:** `moonlantern-0.2.0-linux-x86_64.tar.gz`. MoonLantern 0.1.0 offers this update by itself.
 
-- **Select several mods**: Ctrl-click to add or remove a mod, Shift-click to select a range, just like in a file manager. Drag the selection to move it in the load order or to turn it on or off, or use the buttons (up/down, To top, To bottom, Turn on, Turn off) on all of them at once.
-- **Profiles**: keep several named load orders and switch between them from the 👤 button next to Save order. Switching writes that order to the game straight away (with the usual backup). Save order also updates the active profile. New, Rename and Delete (to the trash) are in the same menu. On first start, your current order becomes the "Default" profile. Profiles are stored in `~/.config/moonlantern/profiles/` in the same format as saved order files.
+- **Select several mods** with Ctrl-click or Shift-click, then drag them or use the buttons on all of them.
+- **Profiles**: keep several load orders and switch with the 👤 button. Your current order becomes "Default".
 
 ## v0.1.0 — first public release
 
-MoonLantern is a mod manager for Baldur's Gate 3 on Linux.
+**Download:** `moonlantern-0.1.0-linux-x86_64.tar.gz` (not the "Source code" files). Unpack it and run `./install.sh`, or run `./moonlantern` directly. Needs a 64-bit Linux PC.
 
-**Download:** `moonlantern-0.1.0-linux-x86_64.tar.gz` (not the "Source code" files, which GitHub adds to every release for developers). Unpack it and run `./install.sh`, or just run `./moonlantern` from the unpacked folder. You need a 64-bit Linux PC (x86_64).
+- Finds the game: Steam (also Flatpak and Snap), Heroic, Lutris and Bottles; native or Proton.
+- Load order: drag to reorder, double-click to turn mods on or off.
+- Checks requirements and can fix the order.
+- Adds mods from `.pak`, `.zip`, `.7z` and `.rar`, by button or drag and drop.
+- Backs up your order on every save, and can lock it so the game can't reset it.
+- Installs and updates the Script Extender (Proton).
+- Saves and loads order files.
+- Updates itself.
 
-### What it does
-- Finds the game on its own: Steam (normal, Flatpak, Snap), Heroic, Lutris and Bottles, for both the native Linux version and the Windows version through Proton.
-- Shows your load order and installed mods; drag to reorder, double-click to turn mods on or off.
-- Checks requirements and can fix the order for you. Parts of the game itself (GustavX, CrossplayUI, PhotoMode…) are recognised and never reported as missing.
-- Adds mods from `.pak` files or `.zip`, `.7z` and `.rar` downloads, by button or by dropping them on the window.
-- Asks which one to keep when a download contains several versions of the same mod.
-- Backs up your old order on every save, and can lock the order file so the game can't reset it.
-- Installs and updates the Script Extender (Windows version through Proton).
-- Saves load orders to files and loads them again.
-- Updates itself: checks for new MoonLantern versions when it starts.
-
-### Good to know
-- This is an early version. Found a problem? Please [open an issue](https://github.com/knixel-mods/moonlantern/issues).
-- The `.sha256` file is the download's fingerprint. MoonLantern's updater uses it to check future downloads; you can check this one with `sha256sum -c moonlantern-0.1.0-linux-x86_64.tar.gz.sha256`.
+Found a problem? [Open an issue](https://github.com/knixel-mods/moonlantern/issues). Check your download with `sha256sum -c moonlantern-0.1.0-linux-x86_64.tar.gz.sha256`.

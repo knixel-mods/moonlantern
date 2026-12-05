@@ -161,9 +161,11 @@ pub fn install(game_dir: &Path, rel: &Release) -> Result<String, String> {
     Ok(rel.tag.clone())
 }
 
-/// Remove the loader (to the desktop trash when possible).
+/// Remove the loader (to the desktop trash when possible). It can be downloaded again any time,
+/// so it's deleted when the trash isn't available.
 pub fn uninstall(game_dir: &Path) -> Result<(), String> {
-    crate::mods::remove_package(&dll_path(game_dir))?;
+    let dll = dll_path(game_dir);
+    crate::mods::move_to_trash(&dll).or_else(|_| std::fs::remove_file(&dll).map_err(|e| e.to_string()))?;
     let _ = std::fs::remove_file(record_path());
     Ok(())
 }

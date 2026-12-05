@@ -86,10 +86,48 @@ pub struct Library {
     pub duplicates: Vec<Vec<usize>>,
 }
 
+/// A saved order as JSON. MoonLantern reads `mods` (full details); BG3 Mod Manager reads `Order`
+/// (mod ID and name) and ignores the rest, so one file loads in both.
 #[derive(Serialize, Deserialize)]
 struct OrderFile {
+    #[serde(default)]
     name: String,
-    mods: Vec<ModRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mods: Option<Vec<ModRef>>,
+    #[serde(rename = "Order", default, skip_serializing_if = "Option::is_none")]
+    bg3mm: Option<Vec<Bg3mmEntry>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Bg3mmEntry {
+    #[serde(rename = "UUID")]
+    uuid: String,
+    #[serde(rename = "Name", default)]
+    name: String,
+}
+
+/// An order as JSON that both MoonLantern and BG3 Mod Manager can load.
+pub fn order_json(name: &str, mods: &[ModRef]) -> String {
+    let f = OrderFile {
+        name: name.into(),
+        mods: Some(mods.to_vec()),
+        bg3mm: Some(mods.iter().map(|m| Bg3mmEntry { uuid: m.uuid.clone(), name: m.name.clone() }).collect()),
+    };
+    serde_json::to_string_pretty(&f).unwrap_or_default()
+}
+
+/// Read an order saved by MoonLantern or by BG3 Mod Manager.
+pub fn parse_order_json(text: &str) -> Result<Vec<ModRef>, String> {
+    let f: OrderFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("Not a saved order: {e}"))?;
+    match (f.mods, f.bg3mm) {
+        (Some(mods), _) => Ok(mods),
+        (None, Some(order)) => Ok(order
+            .into_iter()
+            .filter(|e| !e.uuid.trim().is_empty())
+            .map(|e| ModRef { uuid: e.uuid.trim().to_string(), name: e.name, ..Default::default() })
+            .collect()),
+        (None, None) => Err("Not a saved order: it has no list of mods".into()),
+    }
 }
 
 impl Library {
@@ -153,7 +191,7 @@ impl Library {
         let mut removed = 0;
         let mut problem = None;
         for i in group.into_iter().filter(|&i| i != keep) {
-            match remove_package(&self.installed[i].file) {
+            match move_to_trash(&self.installed[i].file) {
                 Ok(()) => removed += 1,
                 Err(e) => problem = Some(format!("{}: {e}", self.installed[i].file_name)),
             }
@@ -383,9 +421,7 @@ impl Library {
 
     pub fn export_order(&self, path: &Path) -> Result<(), String> {
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        let f = OrderFile { name, mods: self.active.clone() };
-        let text = serde_json::to_string_pretty(&f).map_err(|e| e.to_string())?;
-        std::fs::write(path, text).map_err(|e| e.to_string())
+        std::fs::write(path, order_json(&name, &self.active)).map_err(|e| e.to_string())
     }
 
     /// Replace the active list with a saved order; returns how many listed mods aren't installed.
@@ -394,7 +430,7 @@ impl Library {
         let mods: Vec<ModRef> = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lsx")) {
             lsx::parse_modsettings(&text)?.mods.into_iter().filter(|m| !lsx::is_built_in(&m.folder)).collect()
         } else {
-            serde_json::from_str::<OrderFile>(&text).map_err(|e| format!("Not a saved order: {e}"))?.mods
+            parse_order_json(&text)?
         };
         let mut missing = 0;
         self.active.clear();
@@ -402,9 +438,15 @@ impl Library {
             if self.active_pos(&m.uuid).is_some() {
                 continue;
             }
-            if self.find_installed(&m.uuid).is_none() {
-                missing += 1;
-            }
+            // BG3 Mod Manager orders only have the ID and name: take the rest from the package.
+            let m = match self.find_installed(&m.uuid) {
+                None => {
+                    missing += 1;
+                    m
+                }
+                Some(i) if m.folder.is_empty() => i.meta.as_ref().map_or(m, |x| x.module.clone()),
+                Some(_) => m,
+            };
             self.active.push(m);
         }
         self.dirty = true;
@@ -524,10 +566,10 @@ pub fn import_files_with_progress(
 
 /// The most one download may unpack to. The biggest mods are a few GB; anything past this is
 /// treated as a broken or rigged archive ("zip bomb") and stopped before it can fill the disk.
-const MAX_UNPACKED: u64 = 8 * 1024 * 1024 * 1024;
+pub(crate) const MAX_UNPACKED: u64 = 8 * 1024 * 1024 * 1024;
 
 /// Writes into one unpacked file while counting against the download's shared size budget.
-struct Limited {
+pub(crate) struct Limited {
     file: std::fs::File,
     left: Arc<AtomicU64>,
 }
@@ -548,19 +590,19 @@ impl std::io::Write for Limited {
 /// Unpacked `.pak` files go to temporary names first; only when the whole archive unpacked
 /// cleanly are they renamed into place. Otherwise they're removed, so a damaged or oversized
 /// download never leaves half a mod behind.
-struct Staging {
+pub(crate) struct Staging {
     mods_dir: PathBuf,
     parts: Vec<(PathBuf, String)>,
     left: Arc<AtomicU64>,
 }
 
 impl Staging {
-    fn new(mods_dir: &Path) -> Staging {
+    pub(crate) fn new(mods_dir: &Path) -> Staging {
         Staging { mods_dir: mods_dir.to_path_buf(), parts: Vec::new(), left: Arc::new(AtomicU64::new(MAX_UNPACKED)) }
     }
 
     /// A writer for this `.pak`, or `None` when the archive already had one by that name.
-    fn create(&mut self, name: String) -> std::io::Result<Option<Limited>> {
+    pub(crate) fn create(&mut self, name: String) -> std::io::Result<Option<Limited>> {
         if self.parts.iter().any(|(_, n)| *n == name) {
             return Ok(None);
         }
@@ -570,7 +612,7 @@ impl Staging {
         Ok(Some(Limited { file, left: self.left.clone() }))
     }
 
-    fn finish(self, unpacked: Result<(), String>) -> Result<Vec<String>, String> {
+    pub(crate) fn finish(self, unpacked: Result<(), String>) -> Result<Vec<String>, String> {
         let result = unpacked.and_then(|()| {
             for (part, name) in &self.parts {
                 std::fs::rename(part, self.mods_dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
@@ -609,7 +651,7 @@ fn import_zip(path: &Path, mods_dir: &Path) -> Result<Vec<String>, String> {
 
 /// The bare file name of an archive entry if it's a `.pak`. Only the name is ever used, never the
 /// folder path stored in the archive, so nothing can be written outside the Mods folder.
-fn pak_file_name(entry_name: &str) -> Option<String> {
+pub(crate) fn pak_file_name(entry_name: &str) -> Option<String> {
     let name = entry_name.rsplit(['/', '\\']).next()?.trim();
     (name.to_lowercase().ends_with(".pak") && name.len() > 4 && name != "." && name != "..").then(|| name.to_string())
 }
@@ -658,18 +700,29 @@ fn import_rar(path: &Path, mods_dir: &Path) -> Result<Vec<String>, String> {
     staging.finish(unpacked)
 }
 
-/// Move a mod package to the desktop trash (falls back to deleting it).
-pub fn remove_package(path: &Path) -> Result<(), String> {
-    let trashed = std::process::Command::new("gio")
+/// Move a file to the desktop trash. Never deletes: when the trash isn't available (e.g. a Steam
+/// library on another drive), it fails and the file stays where it is.
+pub fn move_to_trash(path: &Path) -> Result<(), String> {
+    let out = std::process::Command::new("gio")
         .arg("trash")
         .arg(path)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if trashed {
+        .output()
+        .map_err(|e| format!("the trash isn't available ({e})"))?;
+    if out.status.success() {
         Ok(())
     } else {
-        std::fs::remove_file(path).map_err(|e| e.to_string())
+        let why = String::from_utf8_lossy(&out.stderr);
+        let why = why.trim().rsplit(": ").next().unwrap_or("").trim();
+        Err(if why.is_empty() { "the trash isn't available for this folder".into() } else { format!("the trash isn't available for this folder ({why})") })
+    }
+}
+
+/// A file size for people: "12.3 GB", "537.0 MB", "2 KB".
+pub fn human_size(b: u64) -> String {
+    match b {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b => format!("{:.0} KB", (b as f64 / 1024.0).max(1.0)),
     }
 }
 
@@ -725,6 +778,20 @@ mod tests {
         let mut s = ModSettings::default();
         s.mods = vec![lsx::default_base_module(), mods[2].0.clone(), mods[1].0.clone(), mods[3].0.clone(), mk("11111111-0000-0000-0000-000000000009", "Old Removed Mod", "OldMod", v(1, 0, 0))];
         std::fs::write(dir.join("PlayerProfiles/Public/modsettings.lsx"), lsx::write_modsettings(&s)).unwrap();
+    }
+
+    #[test]
+    fn order_files_work_with_bg3_mod_manager() {
+        // BG3 Mod Manager's own format: only ID and name.
+        let theirs = parse_order_json("\u{feff}{\"Order\":[{\"UUID\":\"a\",\"Name\":\"A\"},{\"UUID\":\" \",\"Name\":\"?\"}]}").unwrap();
+        assert_eq!(theirs, vec![ModRef { uuid: "a".into(), name: "A".into(), ..Default::default() }]);
+        // Ours carries both: full details for MoonLantern, `Order` for BG3 Mod Manager.
+        let ours = order_json("x", &[r("b")]);
+        let v: serde_json::Value = serde_json::from_str(&ours).unwrap();
+        assert_eq!(v["Order"][0]["UUID"], "b");
+        assert_eq!(parse_order_json(&ours).unwrap()[0].folder, "b");
+        assert!(parse_order_json("{\"name\":\"x\"}").is_err());
+        assert!(parse_order_json("{\"name\":\"old\",\"mods\":[]}").unwrap().is_empty(), "older MoonLantern files");
     }
 
     #[test]
