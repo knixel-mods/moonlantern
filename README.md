@@ -38,6 +38,8 @@ It finds your game on its own, shows your mods and their load order, and writes 
 
 Everyone in a co-op game needs the same mods, in the same versions and order. A multiplayer pack makes that one file.
 
+![The Export multiplayer pack window: the choice between load order + mod files and load order only, with a note on importing in BG3 Mod Manager](docs/screenshots/multiplayer.png)
+
 1. **Export**: 👥 Multiplayer → Export pack…, and choose:
    - **Load order + mod files**: your friends get everything in one zip.
    - **Load order only**: a small file; your friends download the mods themselves. The `Mod list.txt` inside says which mods and versions they need.
