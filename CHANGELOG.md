@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.0
+
+**Download:** `moonlantern-0.3.0-linux-x86_64.tar.gz`. If you already run 0.2.1 or newer, MoonLantern offers this update by itself when it starts.
+
+- **Multiplayer packs**: a new 👥 Multiplayer menu. **Export pack…** saves your active mods in load order, plus always-loaded packages, with their exact versions (size and SHA-256), and, if you choose **Load order + mod files** (instead of **Load order only**), the mod files, into one `.moonlantern-pack.zip`. Every pack has a readable `Mod list.txt` with each mod's version, author and file, so friends who don't use MoonLantern know what to download. **Import pack…** (or dropping the pack on the window) first shows what will change, then installs the pack as a new profile and saves its order to the game. If you already have another version of a mod, the pack's version replaces it (the old file goes to the trash). If any file in the pack doesn't match its fingerprint, nothing is installed. Share packs only with your co-op group and respect mod authors' permissions.
+- **Works with BG3 Mod Manager** (Windows): friends on Windows open your pack in BG3 Mod Manager with **File → Import Order & Mods from Archive**, so mixed Linux/Windows groups can share one file. Saved order files (📋 Orders) load there too. MoonLantern can import BG3 Mod Manager's order files (.json) and its exported zips (order + mods) as a new profile.
+- **Always-loaded packages stay in view**: packages that replace game files now have their own section pinned below the inactive mods, instead of sitting at the very end of that list, where a long list of inactive mods hid them.
+- **Top buttons no longer overlap** in a smaller window: the bar now measures its buttons and moves them onto a second row as soon as they stop fitting.
+
 ## v0.2.2
 
 **Download:** `moonlantern-0.2.2-linux-x86_64.tar.gz`.

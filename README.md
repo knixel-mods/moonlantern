@@ -28,6 +28,8 @@ It finds your game on its own, shows your mods and their load order, and writes 
 - **Safe saving**: every save keeps a backup of the old order. You can also lock the order file so the game can't reset it.
 - **Script Extender**: installs and updates it from its official release page (Windows version through Proton only).
 - **Profiles**: keep several named load orders (say, "Honour run" and "Everything") and switch between them from the 👤 button. Switching writes that order to the game right away; Save order updates the active profile.
+- **Multiplayer packs**: from 👥 Multiplayer, export your active mods, their exact versions and the load order as one `.moonlantern-pack.zip`. Your co-op group imports it (or drops it on the window) and gets the same setup as a new profile. Every file is checked against its fingerprint before it is installed. Choose **Load order + mod files** (friends get everything) or **Load order only** (small; friends need the same mods already).
+- **Works with BG3 Mod Manager**: a mixed Linux/Windows group can share. Friends on Windows open your pack in BG3 Mod Manager with **File → Import Order & Mods from Archive**, whichever option you chose (*Import Mod…* only installs the mods, without the order). MoonLantern imports BG3 Mod Manager's exported zips and order files too. BG3 Mod Manager's zips leave out always-loaded mods (overrides), so a Windows player who uses any has to send those files separately. Only MoonLantern packs carry the exact versions, so mismatches are caught only when importing into MoonLantern.
 - **Saved orders**: export your load order to a file, load it again, or copy it as text to share.
 - **Play** button that saves first and then starts the game through Steam.
 - **Stays up to date**: checks for a new MoonLantern version when it starts, and updates itself with one click (the download is checked against its published fingerprint first). You can turn the check off in Settings.
@@ -56,6 +58,8 @@ Prefer not to install? You can also just run `./moonlantern` from the unpacked f
   `WINEDLLOVERRIDES="DWrite=n,b" %command% --skip-launcher`
 - **"Data mismatch" warning**: Larian's launcher shows this when mods or the Script Extender are installed. It's expected. `--skip-launcher` skips that launcher.
 - **Where things are kept**: settings, profiles (`profiles/`) and order backups are in `~/.config/moonlantern`.
+
+- **Sharing mod files**: a multiplayer pack with mod files in it passes other people's work along. Share packs only with your co-op group, and check each mod's permissions; many authors don't allow their files to be re-uploaded. If you're unsure, choose "Load order only" so each player downloads the mods from the original page.
 
 ## Problems and ideas
 
