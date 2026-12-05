@@ -9,6 +9,7 @@
 - **What's new**: after an update, MoonLantern shows what changed. Find it again under About.
 - **Always-loaded mods** now have their own section, so a long list can't hide them.
 - **Top buttons** no longer overlap in small windows.
+- **Safer removing**: when the trash isn't available, MoonLantern asks before deleting a mod for good.
 
 ## v0.2.2
 

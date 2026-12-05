@@ -191,7 +191,7 @@ impl Library {
         let mut removed = 0;
         let mut problem = None;
         for i in group.into_iter().filter(|&i| i != keep) {
-            match remove_package(&self.installed[i].file) {
+            match move_to_trash(&self.installed[i].file) {
                 Ok(()) => removed += 1,
                 Err(e) => problem = Some(format!("{}: {e}", self.installed[i].file_name)),
             }
@@ -700,18 +700,20 @@ fn import_rar(path: &Path, mods_dir: &Path) -> Result<Vec<String>, String> {
     staging.finish(unpacked)
 }
 
-/// Move a mod package to the desktop trash (falls back to deleting it).
-pub fn remove_package(path: &Path) -> Result<(), String> {
-    let trashed = std::process::Command::new("gio")
+/// Move a file to the desktop trash. Never deletes: when the trash isn't available (e.g. a Steam
+/// library on another drive), it fails and the file stays where it is.
+pub fn move_to_trash(path: &Path) -> Result<(), String> {
+    let out = std::process::Command::new("gio")
         .arg("trash")
         .arg(path)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if trashed {
+        .output()
+        .map_err(|e| format!("the trash isn't available ({e})"))?;
+    if out.status.success() {
         Ok(())
     } else {
-        std::fs::remove_file(path).map_err(|e| e.to_string())
+        let why = String::from_utf8_lossy(&out.stderr);
+        let why = why.trim().rsplit(": ").next().unwrap_or("").trim();
+        Err(if why.is_empty() { "the trash isn't available for this folder".into() } else { format!("the trash isn't available for this folder ({why})") })
     }
 }
 

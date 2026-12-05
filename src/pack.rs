@@ -425,7 +425,9 @@ pub fn install(path: &Path, m: &Manifest, items: &[Item], mods_dir: &Path, mut p
         for (it, _) in &wanted {
             if let Status::Replace(old) = &it.status {
                 for p in old {
-                    mods::remove_package(p).map_err(|e| format!("Couldn't move the old {} to the trash: {e}", p.display()))?;
+                    mods::move_to_trash(p).map_err(|e| {
+                        format!("Couldn't move the old {} to the trash: {e}. Nothing was installed. Move or delete that file yourself, then import the pack again.", p.display())
+                    })?;
                 }
             }
         }
@@ -546,9 +548,18 @@ mod tests {
         let man = read_manifest(&pack, |_, _, _| {}).unwrap();
         let items = plan(&man, &lib(&b, &[]), |_, _, _| {});
         assert_eq!(items[0].status, Status::Replace(vec![b.join("Mods/One-v1.pak")]));
-        install(&pack, &man, &items, &b.join("Mods"), |_, _, _| {}).unwrap();
-        assert!(b.join("Mods/One-v2.pak").exists());
-        assert!(!b.join("Mods/One-v1.pak").exists());
+        match install(&pack, &man, &items, &b.join("Mods"), |_, _, _| {}) {
+            Ok(_) => {
+                assert!(b.join("Mods/One-v2.pak").exists());
+                assert!(!b.join("Mods/One-v1.pak").exists());
+            }
+            // Folders without a trash (like /tmp): the old version is never deleted, and nothing is installed.
+            Err(e) => {
+                assert!(e.contains("trash"), "{e}");
+                assert!(b.join("Mods/One-v1.pak").exists(), "old version kept");
+                assert!(!b.join("Mods/One-v2.pak").exists(), "nothing installed");
+            }
+        }
     }
 
     /// Rewrite a pack with a changed manifest and/or changed file contents.

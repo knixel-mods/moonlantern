@@ -11,7 +11,7 @@ use crate::whatsnew;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 
 
@@ -56,6 +56,8 @@ enum List {
 
 enum Confirm {
     Remove(PathBuf, String),
+    /// Moving to the trash failed (the reason): offer to delete for good.
+    DeleteForever(PathBuf, String, String),
     Reload,
     Quit,
     SwitchProfile(String),
@@ -763,6 +765,11 @@ impl ModManagerApp {
         let list = |ui: &mut egui::Ui, f: &dyn Fn(&pack::Status) -> bool, color: Color32| {
             for i in p.items.iter().filter(|i| f(&i.status)) {
                 ui.label(RichText::new(format!("   • {}  ({})", i.name, i.file)).small().color(color));
+                // Name the installed files that go to the trash: they may be named differently.
+                if let pack::Status::Replace(old) = &i.status {
+                    let names: Vec<String> = old.iter().map(|o| o.file_name().map_or_else(|| o.display().to_string(), |n| n.to_string_lossy().into_owned())).collect();
+                    ui.label(RichText::new(format!("        replaces your {}", names.join(", "))).small().color(TEXT_DIM));
+                }
             }
         };
         let replace = |s: &pack::Status| matches!(s, pack::Status::Replace(_));
@@ -2083,10 +2090,27 @@ impl ModManagerApp {
         self.about_open = open;
     }
 
+    /// A mod's file is gone: rescan, keeping the edited order minus that mod.
+    fn mod_removed(&mut self, path: &Path, message: String) {
+        let uuid = self.lib.installed.iter().find(|m| m.file == path).and_then(|m| m.uuid()).map(str::to_string);
+        let was_dirty = self.lib.dirty;
+        let active = std::mem::take(&mut self.lib.active);
+        self.lib = Library::scan(&self.locs);
+        self.lib.active = active.into_iter().filter(|a| Some(&a.uuid) != uuid.as_ref()).collect();
+        self.lib.dirty = was_dirty || uuid.is_some();
+        self.select(None);
+        self.info(message);
+    }
+
     fn confirm_window(&mut self, ctx: &egui::Context) {
         let Some(c) = self.confirm.take() else { return };
         let (title, text, yes) = match &c {
             Confirm::Remove(_, name) => ("Remove mod", format!("Move “{name}” to the trash? You can restore it from the trash later."), "Move to trash"),
+            Confirm::DeleteForever(_, name, why) => (
+                "Can't use the trash",
+                format!("Couldn't move “{name}” to the trash: {why}.\n\nDelete it permanently instead? This can't be undone."),
+                "Delete permanently",
+            ),
             Confirm::Reload => ("Unsaved changes", "Reload and lose the changes you haven't saved?".to_string(), "Reload"),
             Confirm::Quit => ("Unsaved changes", "Quit without saving the new order?".to_string(), "Quit without saving"),
             Confirm::SwitchProfile(name) => ("Unsaved changes", format!("Switch to “{name}” and lose the changes you haven't saved?"), "Switch without saving"),
@@ -2113,22 +2137,14 @@ impl ModManagerApp {
             None => self.confirm = Some(c),
             Some(false) => {}
             Some(true) => match c {
-                Confirm::Remove(path, name) => {
-                    match mods::remove_package(&path) {
-                        Ok(()) => {
-                            let uuid = self.lib.installed.iter().find(|m| m.file == path).and_then(|m| m.uuid()).map(str::to_string);
-                            let was_dirty = self.lib.dirty;
-                            let active = std::mem::take(&mut self.lib.active);
-                            self.lib = Library::scan(&self.locs);
-                            // keep the edited order, minus the removed mod
-                            self.lib.active = active.into_iter().filter(|a| Some(&a.uuid) != uuid.as_ref()).collect();
-                            self.lib.dirty = was_dirty || uuid.is_some();
-                            self.select(None);
-                            self.info(format!("Moved “{name}” to the trash. Press Save order to update the game."));
-                        }
-                        Err(e) => self.error(format!("Couldn't remove “{name}”: {e}")),
-                    }
-                }
+                Confirm::Remove(path, name) => match mods::move_to_trash(&path) {
+                    Ok(()) => self.mod_removed(&path, format!("Moved “{name}” to the trash. Press Save order to update the game.")),
+                    Err(why) => self.confirm = Some(Confirm::DeleteForever(path, name, why)),
+                },
+                Confirm::DeleteForever(path, name, _) => match std::fs::remove_file(&path) {
+                    Ok(()) => self.mod_removed(&path, format!("Deleted “{name}”. Press Save order to update the game.")),
+                    Err(e) => self.error(format!("Couldn't delete “{name}”: {e}")),
+                },
                 Confirm::Reload => self.reload(),
                 Confirm::Quit => {
                     self.allow_quit = true;
@@ -2137,7 +2153,7 @@ impl ModManagerApp {
                 Confirm::SwitchProfile(name) => self.switch_profile(name),
                 Confirm::DeleteProfile(name) => {
                     let dir = profiles::dir();
-                    match mods::remove_package(&profiles::path(&dir, &name)) {
+                    match mods::move_to_trash(&profiles::path(&dir, &name)) {
                         Ok(()) => self.info(format!("Moved the profile “{name}” to the trash.")),
                         Err(e) => self.error(format!("Couldn't delete “{name}”: {e}")),
                     }
