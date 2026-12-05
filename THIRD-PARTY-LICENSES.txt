@@ -183,7 +183,7 @@ Each is listed with its licence, followed by the licence and notice files it shi
   phf_generator 0.14.0  —  MIT
   phf_macros 0.14.0  —  MIT
   phf_shared 0.14.0  —  MIT
-  pin-project-lite 0.2.18  —  Apache-2.0 OR MIT
+  pin-project-lite 0.2.19  —  Apache-2.0 OR MIT
   piper 0.2.5  —  MIT OR Apache-2.0
   pkg-config 0.3.34  —  MIT OR Apache-2.0
   png 0.18.1  —  MIT OR Apache-2.0
@@ -227,7 +227,7 @@ Each is listed with its licence, followed by the licence and notice files it shi
   serde_json 1.0.154  —  MIT OR Apache-2.0
   serde_repr 0.1.21  —  MIT OR Apache-2.0
   sevenz-rust2 0.27.0  —  Apache-2.0
-  sha2 0.11.2  —  MIT OR Apache-2.0
+  sha2 0.11.3  —  MIT OR Apache-2.0
   shlex 2.0.1  —  MIT OR Apache-2.0
   signal-hook-registry 1.4.8  —  MIT OR Apache-2.0
   simd-adler32 0.3.10  —  MIT
@@ -32058,7 +32058,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-pin-project-lite 0.2.18
+pin-project-lite 0.2.19
 Licence: Apache-2.0 OR MIT
 Source: https://github.com/taiki-e/pin-project-lite
 ==============================================================================
@@ -41446,7 +41446,7 @@ Source: https://github.com/hasenbanck/sevenz-rust
    limitations under the License.
 
 ==============================================================================
-sha2 0.11.2
+sha2 0.11.3
 Licence: MIT OR Apache-2.0
 Source: https://github.com/RustCrypto/hashes
 ==============================================================================
