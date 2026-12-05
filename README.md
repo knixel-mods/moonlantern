@@ -71,6 +71,7 @@ Prefer not to install? You can also just run `./moonlantern` from the unpacked f
 - **Script Extender** only works with the Windows version through Proton. In Steam, set the game's launch options to
   `WINEDLLOVERRIDES="DWrite=n,b" %command% --skip-launcher`
 - **"Data mismatch" warning**: Larian's launcher shows this when mods or the Script Extender are installed. It's expected. `--skip-launcher` skips that launcher.
+- **Internet**: MoonLantern only talks to GitHub. When it starts, it checks for a new MoonLantern (you can turn this off in Settings) and, if the Script Extender is installed, for a new Script Extender. Downloads only happen when you press a button.
 - **Where things are kept**: settings, profiles (`profiles/`) and order backups are in `~/.config/moonlantern`.
 
 ## Problems and ideas
