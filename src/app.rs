@@ -15,6 +15,8 @@ use std::sync::{mpsc, Arc, Mutex};
 
 
 // MoonLantern brand: Moonlight #EADFB4 on Midnight #1F1B3F, with darker and lighter Midnight shades.
+/// Height of one mod row in the lists.
+const ROW_HEIGHT: f32 = 42.0;
 const MOON: Color32 = Color32::from_rgb(0xEA, 0xDF, 0xB4);
 const MIDNIGHT: Color32 = Color32::from_rgb(0x1F, 0x1B, 0x3F);
 const MOON_DIM: Color32 = Color32::from_rgb(0x4A, 0x43, 0x6E);
@@ -165,6 +167,16 @@ pub struct ModManagerApp {
     pack_export: Option<bool>,
     pack_preview: Option<PackPreview>,
     logo: egui::TextureHandle,
+}
+
+/// How wide `add_contents` is when laid out on one unwrapped row. Drawn invisibly and disabled,
+/// so nothing shows and nothing can be clicked.
+fn natural_width(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) -> f32 {
+    let rect = Rect::from_min_size(ui.cursor().min, Vec2::new(f32::INFINITY, ui.available_height()));
+    let builder = egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)).sizing_pass().invisible();
+    let mut child = ui.new_child(builder);
+    add_contents(&mut child);
+    child.min_rect().width()
 }
 
 /// The horizontal MoonLantern lockup, scaled down once to twice its on-screen height for crisp edges.
@@ -883,8 +895,14 @@ impl ModManagerApp {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         // Wide: one row. Medium: actions wrap onto a second row. Narrow: everything wraps under the logo.
+        // The choice uses the buttons' measured widths, so adding or relabelling a button can't make them overlap.
         let width = ui.available_width();
-        let (one_row, main_on_top) = (width >= 1150.0, width >= 700.0);
+        let gap = ui.spacing().item_spacing.x;
+        let logo = natural_width(ui, |ui| self.top_logo(ui));
+        let actions = natural_width(ui, |ui| self.top_actions(ui));
+        let main = natural_width(ui, |ui| self.top_main_buttons(ui, false));
+        let main_on_top = logo + gap + main <= width;
+        let one_row = logo + 18.0 + gap + actions + gap + main <= width;
         ui.horizontal(|ui| {
             self.top_logo(ui);
             if one_row {
@@ -908,7 +926,7 @@ impl ModManagerApp {
         ui.add_space(6.0);
     }
 
-    fn top_logo(&mut self, ui: &mut egui::Ui) {
+    fn top_logo(&self, ui: &mut egui::Ui) {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             // Horizontal lockup, Moonlight on Midnight; 164 px wide keeps it above the 160 px minimum.
@@ -1153,7 +1171,7 @@ impl ModManagerApp {
         missing: bool,
     ) -> egui::Response {
         let w = ui.available_width();
-        let (_, rect) = ui.allocate_space(Vec2::new(w, 42.0));
+        let (_, rect) = ui.allocate_space(Vec2::new(w, ROW_HEIGHT));
         let resp = ui.interact(rect, id, Sense::click_and_drag());
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
@@ -1336,6 +1354,64 @@ impl ModManagerApp {
         }
     }
 
+    /// Packages without mod info: they're always loaded and have no place in the order.
+    /// Pinned below the inactive list, so a long list of inactive mods can't push them out of view.
+    /// Returns false when the column is too short to pin them; the caller then lists them inline.
+    fn always_loaded_pinned(&mut self, ui: &mut egui::Ui) -> bool {
+        let n = self.lib.overrides().len();
+        if n == 0 {
+            return true;
+        }
+        let available = ui.available_height();
+        if available < 220.0 {
+            return false;
+        }
+        // Panels size themselves from the previous frame, so give it its height up front:
+        // room for every row, but at most 40% of the column.
+        let (margin, header) = (8.0, ui.spacing().interact_size.y + 6.0);
+        let rows = (n as f32 * (ROW_HEIGHT + 4.0)).min(available * 0.4 - margin - header);
+        let height = margin + header + rows;
+        egui::Panel::bottom("always_loaded")
+            .resizable(false)
+            .size_range(height..=height)
+            .frame(egui::Frame::new().inner_margin(egui::Margin { top: margin as i8, ..Default::default() }))
+            .show(ui, |ui| self.always_loaded(ui, Some(rows)));
+        true
+    }
+
+    /// The "Always loaded" heading and rows; with `scroll_height`, the rows scroll within that height.
+    fn always_loaded(&mut self, ui: &mut egui::Ui, scroll_height: Option<f32>) {
+        let overrides = self.lib.overrides();
+        if overrides.is_empty() {
+            return;
+        }
+        ui.label(RichText::new(format!("Always loaded ({})", overrides.len())).strong())
+            .on_hover_text("These packages have no mod info. They replace game files directly and don't need a place in the order.");
+        ui.add_space(2.0);
+        let rows = |ui: &mut egui::Ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for i in overrides {
+                let m = &self.lib.installed[i];
+                let sub = match &m.error {
+                    Some(e) => format!("Can't read: {e}"),
+                    None => format!("Replaces game files  ·  {}", human_size(m.size)),
+                };
+                let selected = self.sel == Some(Sel::File(m.file.clone()));
+                let resp = Self::row(ui, egui::Id::unique(("ovr", &m.file)), None, &m.file_name, &sub, selected, &[], m.error.is_some());
+                if resp.clicked() {
+                    let f = m.file.clone();
+                    self.select(Some(Sel::File(f)));
+                }
+            }
+        };
+        match scroll_height {
+            Some(h) => {
+                egui::ScrollArea::vertical().id_salt("always_loaded").max_height(h).auto_shrink([false, true]).show(ui, rows);
+            }
+            None => rows(ui),
+        }
+    }
+
     fn inactive_list(&mut self, ui: &mut egui::Ui) {
         let inactive = self.lib.inactive();
         Self::list_header(ui, "Installed, not active", inactive.len(), &mut self.search_inactive);
@@ -1353,6 +1429,8 @@ impl ModManagerApp {
                 }
             }
         });
+
+        let pinned = self.always_loaded_pinned(ui);
 
         let drag = egui::DragAndDrop::payload::<Drag>(ui.ctx());
         let frame_rect = ui.available_rect_before_wrap();
@@ -1395,24 +1473,9 @@ impl ModManagerApp {
                 }
             }
 
-            let overrides = self.lib.overrides();
-            if !overrides.is_empty() {
+            if !pinned {
                 ui.add_space(10.0);
-                ui.label(RichText::new(format!("Always loaded ({})", overrides.len())).strong())
-                    .on_hover_text("These packages have no mod info. They replace game files directly and don't need a place in the order.");
-                for &i in &overrides {
-                    let m = &self.lib.installed[i];
-                    let sub = match &m.error {
-                        Some(e) => format!("Can't read: {e}"),
-                        None => format!("Replaces game files  ·  {}", human_size(m.size)),
-                    };
-                    let selected = self.sel == Some(Sel::File(m.file.clone()));
-                    let resp = Self::row(ui, egui::Id::unique(("ovr", &m.file)), None, &m.file_name, &sub, selected, &[], m.error.is_some());
-                    if resp.clicked() {
-                        let f = m.file.clone();
-                        actions.push(Box::new(move |s| s.select(Some(Sel::File(f)))));
-                    }
-                }
+                self.always_loaded(ui, None);
             }
             ui.add_space(40.0);
         });
