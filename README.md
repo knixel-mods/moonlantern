@@ -20,24 +20,36 @@ It finds your game on its own, shows your mods and their load order, and writes 
 
 ## What it does
 
-- **Finds the game**: Steam (normal, Flatpak, Snap), Heroic, Lutris and Bottles. It works with both the native Linux version and the Windows version through Proton, and uses whichever one the game actually runs as.
-- **Load order**: active mods on the left, in load order; installed but inactive mods on the right. Drag to reorder, double-click to turn a mod on or off. Ctrl-click or Shift-click to select several mods and move them together.
-- **Requirements**: warns when a mod needs another mod that's missing, turned off or loaded below it, and can fix the order for you. Parts of the game itself (such as GustavX, CrossplayUI and PhotoMode) are recognised from your installed game, so they never show up as missing.
-- **Add mods**: `.pak` files, or `.zip`, `.7z` and `.rar` downloads with `.pak` files inside. Use the button or drop the files on the window. Only the `.pak` files are kept.
-- **One version per mod**: if a download contains several versions of the same mod, MoonLantern asks which one to keep.
-- **Safe saving**: every save keeps a backup of the old order. You can also lock the order file so the game can't reset it.
-- **Script Extender**: installs and updates it from its official release page (Windows version through Proton only).
-- **Profiles**: keep several named load orders (say, "Honour run" and "Everything") and switch between them from the 👤 button. Switching writes that order to the game right away; Save order updates the active profile.
-- **Multiplayer packs**: from 👥 Multiplayer, export your active mods, their exact versions and the load order as one `.moonlantern-pack.zip`. Your co-op group imports it (or drops it on the window) and gets the same setup as a new profile. Every file is checked against its fingerprint before it is installed. Choose **Load order + mod files** (friends get everything) or **Load order only** (small; friends need the same mods already).
-- **Works with BG3 Mod Manager**: a mixed Linux/Windows group can share. Friends on Windows open your pack in BG3 Mod Manager with **File → Import Order & Mods from Archive**, whichever option you chose (*Import Mod…* only installs the mods, without the order). MoonLantern imports BG3 Mod Manager's exported zips and order files too. BG3 Mod Manager's zips leave out always-loaded mods (overrides), so a Windows player who uses any has to send those files separately. Only MoonLantern packs carry the exact versions, so mismatches are caught only when importing into MoonLantern.
-- **Saved orders**: export your load order to a file, load it again, or copy it as text to share.
-- **Play** button that saves first and then starts the game through Steam.
-- **Stays up to date**: checks for a new MoonLantern version when it starts, and updates itself with one click (the download is checked against its published fingerprint first). You can turn the check off in Settings.
-- **Fits any window**: buttons wrap and the lists stack in narrow windows.
+- **Finds your game** on its own: Steam (incl. Flatpak/Snap), Heroic, Lutris, Bottles; native or Proton.
+- **Load order**: drag to reorder, double-click to turn mods on or off, select several at once.
+- **Requirements**: warns about missing or misordered mods and can fix the order for you.
+- **Add mods** from `.pak`, `.zip`, `.7z` or `.rar`: with the button or by dropping them on the window.
+- **Profiles**: keep several load orders and switch with one click.
+- **Multiplayer packs**: share your exact mods and order with your co-op group, also with friends on BG3 Mod Manager. [More below](#multiplayer).
+- **Script Extender**: install and update it from the app (Proton).
+- **Safe saving**: every save keeps a backup; optionally lock the order so the game can't reset it.
+- **Play** button, and **updates itself** with one click.
 
 ![The profile menu open: three profiles with the active one ticked, plus New, Rename and Delete](docs/screenshots/profiles.png)
 
 ![The Script Extender window: shows whether it's installed, with buttons to install, update or remove it, and the Steam launch option to copy](docs/screenshots/script-extender.png)
+
+## Multiplayer
+
+Everyone in a co-op game needs the same mods, in the same versions and order. A multiplayer pack makes that one file.
+
+1. **Export**: 👥 Multiplayer → Export pack…, and choose:
+   - **Load order + mod files**: your friends get everything in one zip.
+   - **Load order only**: a small file; your friends download the mods themselves. The `Mod list.txt` inside says which mods and versions they need.
+2. **Import**:
+   - **MoonLantern**: 👥 Multiplayer → Import pack…, or drop the pack on the window. It shows what will change, checks every file's exact version, and installs the pack as a new profile.
+   - **BG3 Mod Manager** (Windows): **File → Import Order & Mods from Archive**. (*Import Mod…* only installs the mods, without the order.)
+3. **The other way round**: MoonLantern also imports zips exported by BG3 Mod Manager.
+
+Good to know:
+- Only MoonLantern checks the exact versions; BG3 Mod Manager doesn't.
+- BG3 Mod Manager's zips leave out always-loaded mods (overrides). A Windows player who uses any has to send those files separately.
+- **Sharing mod files** passes other people's work along. Share packs only with your co-op group, and check each mod's permissions; many authors don't allow their files to be re-uploaded. If you're unsure, choose **Load order only** so each player downloads the mods from the original page.
 
 ## Install
 
@@ -58,8 +70,6 @@ Prefer not to install? You can also just run `./moonlantern` from the unpacked f
   `WINEDLLOVERRIDES="DWrite=n,b" %command% --skip-launcher`
 - **"Data mismatch" warning**: Larian's launcher shows this when mods or the Script Extender are installed. It's expected. `--skip-launcher` skips that launcher.
 - **Where things are kept**: settings, profiles (`profiles/`) and order backups are in `~/.config/moonlantern`.
-
-- **Sharing mod files**: a multiplayer pack with mod files in it passes other people's work along. Share packs only with your co-op group, and check each mod's permissions; many authors don't allow their files to be re-uploaded. If you're unsure, choose "Load order only" so each player downloads the mods from the original page.
 
 ## Problems and ideas
 
