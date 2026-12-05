@@ -28,7 +28,7 @@ It finds your game on its own, shows your mods and their load order, and writes 
 - **Multiplayer packs**: share your exact mods and order with your co-op group, also with friends on BG3 Mod Manager. [More below](#multiplayer).
 - **Script Extender**: install and update it from the app (Proton).
 - **Safe saving**: every save keeps a backup; optionally lock the order so the game can't reset it.
-- **Play** button, and **updates itself** with one click.
+- **Play** button, and **updates itself** with one click, then shows what's new.
 
 ![The profile menu open: three profiles with the active one ticked, plus New, Rename and Delete](docs/screenshots/profiles.png)
 

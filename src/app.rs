@@ -7,6 +7,7 @@ use crate::paths::{self, Config, Locations};
 use crate::profiles;
 use crate::se::{self, GameBuild, Release};
 use crate::selfupdate::{self, AppRelease};
+use crate::whatsnew;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
@@ -148,6 +149,8 @@ pub struct ModManagerApp {
     se_note: Option<(String, bool)>,
     hide_stray: bool,
     about_open: bool,
+    /// The "What's new" window is open with these releases.
+    whats_new: Vec<whatsnew::Release>,
     /// A newer MoonLantern, once found.
     app_update: Option<AppRelease>,
     app_update_job: Option<(&'static str, mpsc::Receiver<AppUpdateMsg>)>,
@@ -236,6 +239,8 @@ fn matches(search: &str, m: &ModRef, author: &str) -> bool {
 impl ModManagerApp {
     pub fn new(cc: &eframe::CreationContext, screenshot: Option<PathBuf>, data_override: Option<PathBuf>) -> Self {
         style(&cc.egui_ctx);
+        // Read before loading: no settings file yet means a fresh install, which gets no "What's new".
+        let fresh_install = !paths::config_dir().join("config.json").exists();
         let cfg = Config::load();
         let locs = Locations::resolve(&cfg, data_override.as_ref());
         let lib = Library::scan(&locs);
@@ -260,6 +265,7 @@ impl ModManagerApp {
             se_note: None,
             hide_stray: false,
             about_open: false,
+            whats_new: Vec::new(),
             app_update: None,
             app_update_job: None,
             app_update_note: None,
@@ -275,6 +281,13 @@ impl ModManagerApp {
             logo: load_logo(&cc.egui_ctx),
         };
         app.sync_profiles();
+        if app.shot.is_none() && app.cfg.last_seen_version != selfupdate::CURRENT {
+            if !fresh_install {
+                app.whats_new = whatsnew::since(&app.cfg.last_seen_version);
+            }
+            app.cfg.last_seen_version = selfupdate::CURRENT.to_string();
+            let _ = app.cfg.save();
+        }
         if app.shot.is_none() && !app.cfg.skip_app_update_check {
             app.app_update_check(&cc.egui_ctx, false);
         }
@@ -1951,6 +1964,56 @@ impl ModManagerApp {
         }
     }
 
+    /// After an update (or from About): what changed, so people who updated with the button see it too.
+    fn whats_new_window(&mut self, ctx: &egui::Context) {
+        if self.whats_new.is_empty() {
+            return;
+        }
+        let mut close = false;
+        let title = format!("What's new in MoonLantern {}", self.whats_new[0].version);
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    let several = self.whats_new.len() > 1;
+                    for r in &self.whats_new {
+                        if several {
+                            ui.label(RichText::new(format!("Version {}", r.version)).strong().color(MOON));
+                        }
+                        for e in &r.entries {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.label("•  ");
+                                if !e.title.is_empty() {
+                                    ui.label(RichText::new(format!("{}: ", e.title)).strong());
+                                }
+                                ui.label(&e.text);
+                            });
+                            ui.add_space(4.0);
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("OK").color(MIDNIGHT)).fill(MOON)).clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        close = true;
+                    }
+                    if ui.button("Full changelog").on_hover_text("Opens the releases on GitHub").clicked() {
+                        open_path(concat!(env!("CARGO_PKG_REPOSITORY"), "/releases").as_ref());
+                    }
+                });
+            });
+        if close {
+            self.whats_new.clear();
+        }
+    }
+
     fn about_window(&mut self, ctx: &egui::Context) {
         if !self.about_open {
             return;
@@ -1990,6 +2053,9 @@ impl ModManagerApp {
                     }
                     if ui.button("Source code").on_hover_text(env!("CARGO_PKG_REPOSITORY")).clicked() {
                         open_path(env!("CARGO_PKG_REPOSITORY").as_ref());
+                    }
+                    if ui.button("What's new").on_hover_text("The changes in this version").clicked() {
+                        self.whats_new = whatsnew::current();
                     }
                     if ui.button("Report a problem").on_hover_text("Opens the issue tracker on GitHub").clicked() {
                         open_path(concat!(env!("CARGO_PKG_REPOSITORY"), "/issues").as_ref());
@@ -2464,6 +2530,7 @@ impl eframe::App for ModManagerApp {
         self.app_update_poll();
         self.app_update_window(&ctx);
         self.about_window(&ctx);
+        self.whats_new_window(&ctx);
         self.confirm_window(&ctx);
         self.profile_window(&ctx);
         self.pack_export_window(&ctx);

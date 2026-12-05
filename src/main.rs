@@ -8,6 +8,7 @@ mod paths;
 mod profiles;
 mod se;
 mod selfupdate;
+mod whatsnew;
 
 use std::path::PathBuf;
 
