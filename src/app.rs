@@ -1,7 +1,8 @@
 //! The window: load order on the left, inactive mods in the middle, details on the right.
 
 use crate::lsx::{version_string, ModRef};
-use crate::mods::{self, DepIssue, Library};
+use crate::mods::{self, human_size, DepIssue, Library};
+use crate::pack;
 use crate::paths::{self, Config, Locations};
 use crate::profiles;
 use crate::se::{self, GameBuild, Release};
@@ -70,18 +71,36 @@ struct ProfilePrompt {
     error: Option<String>,
 }
 
-/// Progress sent back by the background mod import.
+/// Progress sent back by a background job (adding mods, or packing/installing a multiplayer pack).
 enum ImportMsg {
-    /// Started on the file at this index, with this name.
-    Progress(usize, String),
-    Finished(mods::ImportResult),
+    /// Started on item `index` of `total`, with this name.
+    Progress(usize, usize, String),
+    Finished(JobDone),
+}
+
+enum JobDone {
+    Mods(mods::ImportResult),
+    PackRead(Result<PackPreview, String>),
+    PackExported(Result<PathBuf, String>),
+    PackInstalled(Result<(PackPreview, usize), String>),
 }
 
 struct ImportJob {
     rx: mpsc::Receiver<ImportMsg>,
+    title: &'static str,
     total: usize,
     index: usize,
     current: String,
+}
+
+/// A multiplayer pack that was read and checked, waiting for "Import as new profile".
+struct PackPreview {
+    path: PathBuf,
+    manifest: pack::Manifest,
+    items: Vec<pack::Item>,
+    /// The new profile's name.
+    name: String,
+    error: Option<String>,
 }
 
 /// Results of the background MoonLantern update check/install.
@@ -142,6 +161,9 @@ pub struct ModManagerApp {
     /// Saved profile names, read from the profiles folder.
     profiles: Vec<String>,
     profile_prompt: Option<ProfilePrompt>,
+    /// The "Export pack" window is open; the value is the "Load order + mod files" choice.
+    pack_export: Option<bool>,
+    pack_preview: Option<PackPreview>,
     logo: egui::TextureHandle,
 }
 
@@ -191,14 +213,6 @@ fn open_path(target: &std::ffi::OsStr) -> bool {
     std::process::Command::new("xdg-open").arg(target).spawn().is_ok()
 }
 
-fn human_size(b: u64) -> String {
-    match b {
-        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
-        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
-        b => format!("{:.0} KB", (b as f64 / 1024.0).max(1.0)),
-    }
-}
-
 fn matches(search: &str, m: &ModRef, author: &str) -> bool {
     let s = search.trim().to_lowercase();
     s.is_empty()
@@ -244,6 +258,8 @@ impl ModManagerApp {
             import_queue: Vec::new(),
             profiles: Vec::new(),
             profile_prompt: None,
+            pack_export: None,
+            pack_preview: None,
             logo: load_logo(&cc.egui_ctx),
         };
         app.sync_profiles();
@@ -468,22 +484,39 @@ impl ModManagerApp {
         if files.is_empty() {
             return;
         }
-        if self.import_job.is_some() {
+        if self.import_job.is_some() || self.pack_preview.is_some() {
             self.import_queue.extend(files);
             return;
         }
-        let (tx, rx) = mpsc::channel();
+        // A multiplayer pack opens its own import window; anything else waits until that's done.
+        if let Some(i) = files.iter().position(|p| pack::is_pack(p)) {
+            let mut files = files;
+            let pack = files.remove(i);
+            self.import_queue.extend(files);
+            self.read_pack(ctx, pack);
+            return;
+        }
         let total = files.len();
+        self.start_job(ctx, "Adding mods…", move |progress| {
+            JobDone::Mods(mods::import_files_with_progress(&files, &dir, |i, name| progress(i, total, name)))
+        });
+    }
+
+    /// Run `work` on a background thread; the progress window shows while it runs.
+    fn start_job(&mut self, ctx: &egui::Context, title: &'static str, work: impl FnOnce(&mut dyn FnMut(usize, usize, &str)) -> JobDone + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = mods::import_files_with_progress(&files, &dir, |i, name| {
-                let _ = tx.send(ImportMsg::Progress(i, name.to_string()));
-                ctx.request_repaint();
-            });
-            let _ = tx.send(ImportMsg::Finished(result));
+            let (ptx, pctx) = (tx.clone(), ctx.clone());
+            let mut progress = move |i: usize, total: usize, name: &str| {
+                let _ = ptx.send(ImportMsg::Progress(i, total, name.to_string()));
+                pctx.request_repaint();
+            };
+            let done = work(&mut progress);
+            let _ = tx.send(ImportMsg::Finished(done));
             ctx.request_repaint();
         });
-        self.import_job = Some(ImportJob { rx, total, index: 0, current: String::new() });
+        self.import_job = Some(ImportJob { rx, title, total: 0, index: 0, current: String::new() });
     }
 
     fn poll_import(&mut self, ctx: &egui::Context) {
@@ -491,16 +524,25 @@ impl ModManagerApp {
         let mut finished = None;
         while let Ok(msg) = job.rx.try_recv() {
             match msg {
-                ImportMsg::Progress(i, name) => {
+                ImportMsg::Progress(i, total, name) => {
                     job.index = i;
+                    job.total = total;
                     job.current = name;
                 }
-                ImportMsg::Finished(result) => finished = Some(result),
+                ImportMsg::Finished(done) => finished = Some(done),
             }
         }
-        if let Some(result) = finished {
-            self.import_job = None;
-            self.finish_import(result);
+        let Some(done) = finished else { return };
+        self.import_job = None;
+        match done {
+            JobDone::Mods(result) => self.finish_import(result),
+            JobDone::PackRead(Ok(preview)) => self.pack_preview = Some(preview),
+            JobDone::PackRead(Err(e)) => self.error(format!("Couldn't open that pack: {e}")),
+            JobDone::PackExported(Ok(path)) => self.info(format!("Pack saved to {}. Send it to your co-op group; they import it from 👥 Multiplayer.", path.display())),
+            JobDone::PackExported(Err(e)) => self.error(format!("Couldn't export the pack: {e}")),
+            JobDone::PackInstalled(result) => self.finish_pack_install(result),
+        }
+        if self.pack_preview.is_none() {
             let next = std::mem::take(&mut self.import_queue);
             self.add_mods(ctx, next);
         }
@@ -512,7 +554,7 @@ impl ModManagerApp {
             ui.set_width(420.0);
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(22.0).color(MOON));
-                ui.label(RichText::new("Adding mods…").size(17.0).strong().color(MOON));
+                ui.label(RichText::new(job.title).size(17.0).strong().color(MOON));
             });
             ui.add_space(8.0);
             let shown = (job.index + 1).min(job.total);
@@ -526,7 +568,9 @@ impl ModManagerApp {
             if !self.import_queue.is_empty() {
                 ui.label(RichText::new(format!("{} more waiting", self.import_queue.len())).small().color(TEXT_DIM));
             }
-            ui.label(RichText::new("Big .rar and .7z files can take a few seconds each.").small().color(TEXT_DIM));
+            if job.title == "Adding mods…" {
+                ui.label(RichText::new("Big .rar and .7z files can take a few seconds each.").small().color(TEXT_DIM));
+            }
         });
     }
 
@@ -564,6 +608,261 @@ impl ModManagerApp {
             self.info(format!(
                 "Added {} package(s). The download had several versions of the same mod: choose the one you want at the top.",
                 done.len()
+            ));
+        }
+    }
+
+    // ───────────────────────────── Multiplayer packs ─────────────────────────────
+
+    fn multiplayer_menu(&mut self, ui: &mut egui::Ui) {
+        let ready = self.locs.mods_dir().is_some();
+        ui.menu_button("👥  Multiplayer", |ui| {
+            if ui.add_enabled(ready, egui::Button::new("Export pack…"))
+                .on_hover_text("Save your active mods, their exact versions and the load order as one file for your co-op group")
+                .clicked()
+            {
+                ui.close();
+                self.pack_export = Some(true);
+            }
+            if ui.add_enabled(ready, egui::Button::new("Import pack…"))
+                .on_hover_text("Install a pack someone sent you as a new profile: a MoonLantern pack or a BG3 Mod Manager zip (you can also drop it on this window)")
+                .clicked()
+            {
+                ui.close();
+                if let Some(p) = rfd::FileDialog::new().add_filter("MoonLantern pack", &["zip"]).set_title("Import multiplayer pack").pick_file() {
+                    self.add_mods(ui.ctx(), vec![p]);
+                }
+            }
+        })
+        .response
+        .on_hover_text("Share your exact mod setup with your co-op group");
+    }
+
+    /// Read and check a pack in the background, then show what importing it would change.
+    fn read_pack(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let locs = self.locs.clone();
+        let dir = profiles::dir();
+        self.start_job(ctx, "Checking pack…", move |progress| {
+            JobDone::PackRead(pack::read_manifest(&path, &mut *progress).map(|manifest| {
+                let items = pack::plan(&manifest, &Library::scan(&locs), progress);
+                let name = profiles::unique_name(&dir, &manifest.name);
+                PackPreview { path, manifest, items, name, error: None }
+            }))
+        });
+    }
+
+    fn pack_export_window(&mut self, ctx: &egui::Context) {
+        let Some(mut include) = self.pack_export else { return };
+        let overrides = self.lib.overrides();
+        let installed: Vec<&mods::InstalledMod> = self
+            .lib
+            .active
+            .iter()
+            .filter_map(|a| self.lib.find_installed(&a.uuid))
+            .chain(overrides.iter().map(|&i| &self.lib.installed[i]))
+            .collect();
+        let size: u64 = installed.iter().map(|m| m.size).sum();
+        let not_installed = self.lib.active.len() + overrides.len() - installed.len();
+        let mut answer = None;
+        egui::Window::new("Export multiplayer pack")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(format!(
+                    "Packs the {} active mods in load order{}, with their exact versions, so your co-op group can import the same setup.",
+                    self.lib.active.len(),
+                    if overrides.is_empty() { String::new() } else { format!(" and {} always-loaded package(s)", overrides.len()) }
+                ));
+                if self.lib.dirty {
+                    ui.label(RichText::new("It uses the order shown, including changes you haven't saved.").small().color(TEXT_DIM));
+                }
+                if not_installed > 0 {
+                    ui.label(RichText::new(format!("{not_installed} mod(s) in the order aren't installed. Install them or turn them off first.")).color(RED));
+                }
+                ui.label(RichText::new("Friends on Windows can load it in BG3 Mod Manager too: File → Import Order & Mods from Archive (not Import Mod…). Only MoonLantern checks the exact versions.").small().color(TEXT_DIM));
+                ui.add_space(6.0);
+                ui.radio_value(&mut include, true, format!("Load order + mod files ({})", human_size(size)));
+                ui.radio_value(&mut include, false, "Load order only (small; friends need the same mods already)");
+                ui.label(
+                    RichText::new(if include {
+                        "Share packs only with your co-op group. Mods belong to their authors; check each mod's permissions."
+                    } else {
+                        "Only the list goes in the pack. The others download the mods themselves; importing checks that their versions match."
+                    })
+                    .small()
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(not_installed == 0, egui::Button::new(RichText::new("Export…").color(MIDNIGHT)).fill(MOON)).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            None => self.pack_export = Some(include),
+            Some(false) => self.pack_export = None,
+            Some(true) => {
+                self.pack_export = None;
+                let name = if self.cfg.active_profile.is_empty() { "My mods".to_string() } else { self.cfg.active_profile.clone() };
+                let Some(path) = rfd::FileDialog::new()
+                    .add_filter("MoonLantern pack", &["zip"])
+                    .set_file_name(pack::file_name(&name))
+                    .set_title("Export multiplayer pack")
+                    .save_file()
+                else {
+                    return;
+                };
+                // Pack exactly the order shown, read from a fresh scan on the background thread.
+                let (locs, order) = (self.locs.clone(), self.lib.active.clone());
+                // Even without the files, every mod is read once to fingerprint its exact version.
+                let title = if include { "Packing mods…" } else { "Checking mod versions…" };
+                self.start_job(ctx, title, move |progress| {
+                    let mut lib = Library::scan(&locs);
+                    lib.active = order;
+                    JobDone::PackExported(pack::export(&lib, &name, include, &path, progress).map(|()| path))
+                });
+            }
+        }
+    }
+
+    fn pack_preview_window(&mut self, ctx: &egui::Context) {
+        let Some(mut p) = self.pack_preview.take() else { return };
+        let count = |f: &dyn Fn(&pack::Status) -> bool| p.items.iter().filter(|i| f(&i.status)).count();
+        let (new, same) = (count(&|s| *s == pack::Status::New), count(&|s| *s == pack::Status::Same));
+        let list = |ui: &mut egui::Ui, f: &dyn Fn(&pack::Status) -> bool, color: Color32| {
+            for i in p.items.iter().filter(|i| f(&i.status)) {
+                ui.label(RichText::new(format!("   • {}  ({})", i.name, i.file)).small().color(color));
+            }
+        };
+        let replace = |s: &pack::Status| matches!(s, pack::Status::Replace(_));
+        let missing = |s: &pack::Status| *s == pack::Status::Missing;
+        let different = |s: &pack::Status| *s == pack::Status::Different;
+        let needs_se = p.manifest.needs_script_extender && self.locs.script_extender_installed() == Some(false);
+        let mut answer = None;
+        egui::Window::new("Import multiplayer pack")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(480.0);
+                let m = &p.manifest;
+                ui.label(RichText::new(if m.name.is_empty() { "Multiplayer pack" } else { &m.name }).size(17.0).strong().color(MOON));
+                ui.label(RichText::new(format!(
+                    "{} mods in load order{}. Made with {}.",
+                    m.mods.len(),
+                    if m.files.is_empty() { String::new() } else { format!(", {} other package file(s)", m.files.len()) },
+                    m.made_with
+                )).small().color(TEXT_DIM));
+                if !m.includes_files {
+                    ui.label(RichText::new("This pack has only the mod list, not the files.").small().color(AMBER));
+                }
+                if m.from_bg3mm() {
+                    ui.label(RichText::new("BG3 Mod Manager doesn't export always-loaded mods (overrides). If the sender uses any, ask them to send those files separately.").small().color(AMBER));
+                }
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    if new > 0 {
+                        ui.label(format!("{new} will be installed."));
+                    }
+                    if same > 0 {
+                        ui.label(format!("{same} already installed with the same version."));
+                    }
+                    if count(&replace) > 0 {
+                        ui.label(RichText::new(format!("{} have a different version installed. The pack's version replaces it (the old file goes to the trash), and your other profiles will use it too:", count(&replace))).color(AMBER));
+                        list(ui, &replace, AMBER);
+                    }
+                    if count(&different) > 0 {
+                        ui.label(RichText::new(format!("{} have a different version installed. Get the version your group uses to match exactly:", count(&different))).color(AMBER));
+                        list(ui, &different, AMBER);
+                    }
+                    if count(&missing) > 0 {
+                        ui.label(RichText::new(format!("{} aren't installed and aren't in the pack. Download them, then import again:", count(&missing))).color(RED));
+                        list(ui, &missing, RED);
+                    }
+                });
+                if needs_se {
+                    ui.label(RichText::new("Some of these mods need Script Extender, which isn't installed. Install it from the Script Extender button.").color(AMBER));
+                }
+                ui.add_space(8.0);
+                ui.label("New profile name:");
+                ui.text_edit_singleline(&mut p.name);
+                if let Some(e) = &p.error {
+                    ui.label(RichText::new(e).color(RED));
+                }
+                if self.lib.dirty {
+                    ui.label(RichText::new("The changes you haven't saved will be lost.").small().color(AMBER));
+                }
+                ui.label(RichText::new("The new profile becomes active and its order is saved to the game (the old order is backed up).").small().color(TEXT_DIM));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Import as new profile").color(MIDNIGHT)).fill(MOON)).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            None => self.pack_preview = Some(p),
+            Some(false) => {
+                let next = std::mem::take(&mut self.import_queue);
+                self.add_mods(ctx, next);
+            }
+            Some(true) => {
+                let Some(dir) = self.locs.mods_dir() else {
+                    self.error("Choose the game's data folder in Settings first.");
+                    return;
+                };
+                match profiles::validate_name(&profiles::dir(), &p.name, None) {
+                    Err(e) => {
+                        p.error = Some(e);
+                        self.pack_preview = Some(p);
+                    }
+                    Ok(name) => {
+                        p.name = name;
+                        self.start_job(ctx, "Installing pack…", move |progress| {
+                            JobDone::PackInstalled(pack::install(&p.path, &p.manifest, &p.items, &dir, progress).map(|n| (p, n)))
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pack's files are in place: make its profile and apply it like any profile switch.
+    fn finish_pack_install(&mut self, result: Result<(PackPreview, usize), String>) {
+        let (p, installed) = match result {
+            Ok(r) => r,
+            Err(e) => {
+                self.lib = Library::scan(&self.locs);
+                self.error(format!("Couldn't import the pack: {e}"));
+                return;
+            }
+        };
+        let kept = std::mem::take(&mut self.lib.active);
+        self.lib = Library::scan(&self.locs);
+        self.lib.active = p.manifest.order();
+        let dir = profiles::dir();
+        if let Err(e) = profiles::write(&dir, &p.name, &self.lib) {
+            self.lib.active = kept;
+            self.error(format!("Installed {installed} package(s), but couldn't make the profile “{}”: {e}", p.name));
+            return;
+        }
+        self.profiles = profiles::list(&dir);
+        self.switch_profile(p.name.clone());
+        if matches!(&self.status, Some((_, false))) {
+            let different = p.items.iter().filter(|i| i.status == pack::Status::Different).count();
+            self.info(format!(
+                "Imported the pack as “{}”: {installed} package(s) installed, order saved to the game.{}",
+                p.name,
+                if different > 0 { format!(" {different} mod(s) are a different version than the pack's.") } else { String::new() }
             ));
         }
     }
@@ -645,7 +944,7 @@ impl ModManagerApp {
             }
         }
         ui.menu_button("📋  Orders", |ui| {
-            if ui.button("Save this order to a file…").clicked() {
+            if ui.button("Save this order to a file…").on_hover_text("Keep a copy of this order, e.g. before trying something new. To share with friends, use 👥 Multiplayer → Export pack…").clicked() {
                 ui.close();
                 if let Some(p) = rfd::FileDialog::new().add_filter("Load order", &["json"]).set_file_name("my-load-order.json").save_file() {
                     match self.lib.export_order(&p) {
@@ -654,7 +953,7 @@ impl ModManagerApp {
                     }
                 }
             }
-            if ui.button("Load an order from a file…").clicked() {
+            if ui.button("Load an order from a file…").on_hover_text("A MoonLantern or BG3 Mod Manager order (.json), or the game's modsettings.lsx").clicked() {
                 ui.close();
                 if let Some(p) = rfd::FileDialog::new().add_filter("Load order", &["json", "lsx"]).pick_file() {
                     match self.lib.import_order(&p) {
@@ -678,6 +977,7 @@ impl ModManagerApp {
                 open_path(d.as_os_str());
             }
         });
+        self.multiplayer_menu(ui);
         if ui.add_enabled(self.locs.mods_dir().is_some(), egui::Button::new("📂  Mods folder")).clicked() {
             if let Some(d) = self.locs.mods_dir() {
                 let _ = std::fs::create_dir_all(&d);
@@ -1315,6 +1615,7 @@ impl ModManagerApp {
                 "• Double-click a mod to turn it on or off, or drag it between the lists and up and down.",
                 "• Ctrl-click or Shift-click to select several mods, then drag them or use the buttons.",
                 "• Press Save order to write it to the game. The old order is backed up first.",
+                "• 👥 Multiplayer packs hold your mods, their exact versions and the load order, so a co-op group can match it. Importing one makes a new profile.",
                 "• 👤 Profiles are named load orders. Pick one to apply it to the game; Save order updates the active one.",
                 "• SE means the mod needs Script Extender. ⚠ means a requirement is missing or below it.",
                 "• Larian's launcher warns about a “data mismatch” when mods or the Script Extender are installed. That's expected and harmless.",
@@ -1954,10 +2255,11 @@ impl eframe::App for ModManagerApp {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) && self.locs.data_dir.is_some() {
             self.save();
         }
-        // Don't quit halfway through copying a mod.
-        if ctx.input(|i| i.viewport().close_requested()) && self.import_job.is_some() {
+        // Don't quit halfway through copying a mod or writing a pack.
+        if let Some(job) = self.import_job.as_ref().filter(|_| ctx.input(|i| i.viewport().close_requested())) {
+            let what = job.title.trim_end_matches('…').to_lowercase();
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.info("Still adding mods. Close MoonLantern again once that has finished.");
+            self.info(format!("Still {what}. Close MoonLantern again once that has finished."));
         } else if ctx.input(|i| i.viewport().close_requested()) && self.lib.dirty && !self.allow_quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm = Some(Confirm::Quit);
@@ -2088,7 +2390,7 @@ impl eframe::App for ModManagerApp {
                 None => "Choose the game's data folder in Settings before adding mods".into(),
             };
             painter.text(screen.center() - Vec2::new(0.0, 12.0), egui::Align2::CENTER_CENTER, text, FontId::proportional(22.0), MOON);
-            painter.text(screen.center() + Vec2::new(0.0, 18.0), egui::Align2::CENTER_CENTER, ".pak files, or .zip, .7z or .rar archives with .pak files inside", FontId::proportional(14.0), TEXT_DIM);
+            painter.text(screen.center() + Vec2::new(0.0, 18.0), egui::Align2::CENTER_CENTER, ".pak files, .zip, .7z or .rar archives with .pak files inside, or a multiplayer pack", FontId::proportional(14.0), TEXT_DIM);
         }
 
         self.se_poll();
@@ -2101,5 +2403,7 @@ impl eframe::App for ModManagerApp {
         self.about_window(&ctx);
         self.confirm_window(&ctx);
         self.profile_window(&ctx);
+        self.pack_export_window(&ctx);
+        self.pack_preview_window(&ctx);
     }
 }

@@ -2,6 +2,7 @@ mod app;
 mod desktop;
 mod lsx;
 mod mods;
+mod pack;
 mod pak;
 mod paths;
 mod profiles;

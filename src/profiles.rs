@@ -53,6 +53,18 @@ pub fn validate_name(dir: &Path, name: &str, except: Option<&str>) -> Result<Str
     Ok(name.to_string())
 }
 
+/// A free profile name based on `wanted` (e.g. a multiplayer pack's name): unsafe characters
+/// are dropped, and " (2)", " (3)"… is added when the name is taken.
+pub fn unique_name(dir: &Path, wanted: &str) -> String {
+    let clean: String = wanted.chars().filter(|c| *c != '/' && *c != '\\' && !c.is_control()).take(MAX_LEN - 6).collect();
+    let base = clean.trim().trim_start_matches('.').trim();
+    let base = if base.is_empty() { "Multiplayer" } else { base };
+    std::iter::once(base.to_string())
+        .chain((2..).map(|n| format!("{base} ({n})")))
+        .find(|n| validate_name(dir, n, None).is_ok())
+        .unwrap_or_default()
+}
+
 /// Store the library's current order as this profile.
 pub fn write(dir: &Path, name: &str, lib: &Library) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("Can't create the profiles folder: {e}"))?;
@@ -113,6 +125,19 @@ mod tests {
         assert!(validate_name(&d, &"x".repeat(61), None).is_err());
         assert!(validate_name(&d, "honour RUN", None).is_err());
         assert!(validate_name(&d, "honour RUN", Some("Honour run")).is_ok());
+    }
+
+    #[test]
+    fn unique_names() {
+        let d = temp("unique");
+        let lib = Library::default();
+        assert_eq!(unique_name(&d, " Co-op/run "), "Co-oprun");
+        assert_eq!(unique_name(&d, "..."), "Multiplayer");
+        write(&d, "Co-op", &lib).unwrap();
+        assert_eq!(unique_name(&d, "co-op"), "co-op (2)");
+        write(&d, "Co-op (2)", &lib).unwrap();
+        assert_eq!(unique_name(&d, "Co-op"), "Co-op (3)");
+        assert!(unique_name(&d, &"x".repeat(200)).chars().count() <= MAX_LEN);
     }
 
     #[test]
