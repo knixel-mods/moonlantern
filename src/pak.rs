@@ -57,7 +57,8 @@ impl Pak {
         file.read_exact(&mut counts).map_err(|e| format!("file list: {e}"))?;
         let num_files = u32_at(&counts, 0) as usize;
         let compressed_size = u32_at(&counts, 4) as usize;
-        if num_files > 1_000_000 || compressed_size > 512 * 1024 * 1024 {
+        let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+        if num_files > 1_000_000 || compressed_size > 512 * 1024 * 1024 || compressed_size as u64 > file_len {
             return Err("file list is implausibly large".into());
         }
         let mut compressed = vec![0u8; compressed_size];
@@ -117,23 +118,22 @@ impl Pak {
         }
         let size = e.uncompressed_size as usize;
         match method {
-            1 => {
-                let mut out = Vec::with_capacity(size);
-                flate2::read::ZlibDecoder::new(&raw[..])
-                    .read_to_end(&mut out)
-                    .map_err(|e| format!("zlib: {e}"))?;
-                Ok(out)
-            }
-            2 => lz4_flex::block::decompress(&raw, size).or_else(|_| {
-                let mut out = Vec::with_capacity(size);
-                lz4_flex::frame::FrameDecoder::new(&raw[..])
-                    .read_to_end(&mut out)
-                    .map(|_| out)
-                    .map_err(|e| format!("lz4: {e}"))
-            }),
+            1 => unpack_at_most(flate2::read::ZlibDecoder::new(&raw[..]), size).map_err(|e| format!("zlib: {e}")),
+            2 => lz4_flex::block::decompress(&raw, size)
+                .or_else(|_| unpack_at_most(lz4_flex::frame::FrameDecoder::new(&raw[..]), size).map_err(|e| format!("lz4: {e}"))),
             m => Err(format!("unsupported compression method {m}")),
         }
     }
+}
+
+/// Unpack no more than the size the package lists, so a small file can't expand into gigabytes.
+fn unpack_at_most(reader: impl Read, size: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(size);
+    reader.take(size as u64 + 1).read_to_end(&mut out).map_err(|e| e.to_string())?;
+    if out.len() > size {
+        return Err("unpacks to more than the package says".into());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -186,5 +186,17 @@ pub mod tests {
         assert_eq!(pak.entries[0].name, "Mods/A/meta.lsx");
         assert_eq!(pak.read(0).unwrap(), b"hello meta");
         assert_eq!(pak.read(1).unwrap(), b"zz");
+    }
+
+    #[test]
+    fn stops_files_that_unpack_too_large() {
+        use std::io::Write;
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        z.write_all(&vec![0u8; 50 * 1024 * 1024]).unwrap();
+        let bomb = z.finish().unwrap();
+        assert!(bomb.len() < 100 * 1024);
+        assert!(super::unpack_at_most(flate2::read::ZlibDecoder::new(&bomb[..]), 1024).is_err());
+        let ok = super::unpack_at_most(flate2::read::ZlibDecoder::new(&bomb[..]), 50 * 1024 * 1024).unwrap();
+        assert_eq!(ok.len(), 50 * 1024 * 1024);
     }
 }
