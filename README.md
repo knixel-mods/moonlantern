@@ -57,9 +57,13 @@ Good to know:
 
 You need a 64-bit Linux PC (x86_64) with Baldur's Gate 3.
 
-1. Download `moonlantern-<version>-linux-x86_64.tar.gz` from the [latest release](https://github.com/knixel-mods/moonlantern/releases/latest) and unpack it. (The "Source code" downloads that GitHub adds to every release are only for building it yourself.)
-2. Open a terminal in the unpacked folder and run `./install.sh`.
-3. Start **MoonLantern** from your apps menu.
+1. Download `moonlantern-<version>-linux-x86_64.tar.gz` and its `.sha256` file from the [latest release](https://github.com/knixel-mods/moonlantern/releases/latest). (The "Source code" downloads that GitHub adds to every release are only for building it yourself.)
+2. Optional: check the download isn't broken. In the folder with both files, run
+   `sha256sum -c moonlantern-<version>-linux-x86_64.tar.gz.sha256`
+   It should say `OK`. This catches a damaged or swapped file; it can't tell you who made it.
+3. Unpack the `.tar.gz`.
+4. Open a terminal in the unpacked folder and run `./install.sh`.
+5. Start **MoonLantern** from your apps menu.
 
 No admin rights are needed: everything goes into your own home folder. To remove it, run `./uninstall.sh`.
 
@@ -77,6 +81,8 @@ Prefer not to install? You can also just run `./moonlantern` from the unpacked f
 ## Problems and ideas
 
 Found a bug or have an idea? Open an [issue on GitHub](https://github.com/knixel-mods/moonlantern/issues).
+
+Found a security problem? Please don't open a public issue; see [SECURITY.md](SECURITY.md).
 
 ## Build from source
 
