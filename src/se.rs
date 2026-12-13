@@ -3,6 +3,7 @@
 
 use crate::paths::config_dir;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,8 @@ pub const LAUNCH_OPTION: &str = "WINEDLLOVERRIDES=\"DWrite=n,b\" %command% --ski
 pub struct Release {
     pub tag: String,
     asset_url: String,
+    /// The download's SHA-256 (lowercase hex), as GitHub lists it for the release file.
+    sha256: String,
 }
 
 /// What Lantern last installed, so it can tell when an update is out.
@@ -70,6 +73,9 @@ struct ApiRelease {
 struct ApiAsset {
     name: String,
     browser_download_url: String,
+    /// `sha256:<hex>`, filled in by GitHub for files uploaded since mid-2025.
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 fn agent() -> ureq::Agent {
@@ -105,7 +111,24 @@ fn pick_release(api: ApiRelease) -> Result<Release, String> {
     if !asset.browser_download_url.starts_with("https://github.com/Norbyte/bg3se/releases/download/") {
         return Err("the download link points somewhere unexpected, so it was not used".into());
     }
-    Ok(Release { tag: api.tag_name, asset_url: asset.browser_download_url.clone() })
+    // Without a fingerprint a broken or swapped download can't be spotted, so don't install it.
+    let sha256 = asset
+        .digest
+        .as_deref()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("the release doesn't list a SHA-256 fingerprint for its download, so it can't be checked and was not used")?
+        .to_ascii_lowercase();
+    Ok(Release { tag: api.tag_name, asset_url: asset.browser_download_url.clone(), sha256 })
+}
+
+/// Refuse a download whose SHA-256 differs from the one the release lists.
+fn check_sha256(bytes: &[u8], expected: &str) -> Result<(), String> {
+    let actual: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if actual != expected {
+        return Err("the download doesn't match the release's SHA-256 fingerprint (it may be broken or altered), so nothing was installed".into());
+    }
+    Ok(())
 }
 
 /// Pull `DWrite.dll` out of the release zip.
@@ -157,6 +180,7 @@ pub fn install(game_dir: &Path, rel: &Release) -> Result<String, String> {
         .limit(MAX_DOWNLOAD)
         .read_to_vec()
         .map_err(|e| format!("download failed: {e}"))?;
+    check_sha256(&bytes, &rel.sha256)?;
     place_dll(game_dir, &dll_from_zip(&bytes)?, &rel.tag, &record_path())?;
     Ok(rel.tag.clone())
 }
@@ -183,19 +207,44 @@ mod tests {
         buf.into_inner()
     }
 
-    #[test]
-    fn picks_updater_zip_from_official_releases_only() {
-        let api = |url: &str| ApiRelease {
+    const OFFICIAL: &str = "https://github.com/Norbyte/bg3se/releases/download/v33/BG3SE-Updater-1.zip";
+    const HASH: &str = "EDC6CF20D5EE4E2529390251FA5783CFD0F1F378650ECCED3D5D7F39E6B47C8F";
+
+    fn api(url: &str, digest: Option<&str>) -> ApiRelease {
+        ApiRelease {
             tag_name: "v33".into(),
             assets: vec![
-                ApiAsset { name: "notes.txt".into(), browser_download_url: "https://github.com/Norbyte/bg3se/releases/download/v33/notes.txt".into() },
-                ApiAsset { name: "BG3SE-Updater-1.zip".into(), browser_download_url: url.into() },
+                ApiAsset { name: "notes.txt".into(), browser_download_url: "https://github.com/Norbyte/bg3se/releases/download/v33/notes.txt".into(), digest: None },
+                ApiAsset { name: "BG3SE-Updater-1.zip".into(), browser_download_url: url.into(), digest: digest.map(String::from) },
             ],
-        };
-        let r = pick_release(api("https://github.com/Norbyte/bg3se/releases/download/v33/BG3SE-Updater-1.zip")).unwrap();
+        }
+    }
+
+    #[test]
+    fn picks_updater_zip_from_official_releases_only() {
+        let r = pick_release(api(OFFICIAL, Some(&format!("sha256:{HASH}")))).unwrap();
         assert_eq!(r.tag, "v33");
         assert!(r.asset_url.ends_with("BG3SE-Updater-1.zip"));
-        assert!(pick_release(api("https://example.com/evil.zip")).is_err());
+        assert_eq!(r.sha256, HASH.to_ascii_lowercase());
+        assert!(pick_release(api("https://example.com/evil.zip", Some(&format!("sha256:{HASH}")))).is_err());
+    }
+
+    #[test]
+    fn refuses_release_without_usable_fingerprint() {
+        assert!(pick_release(api(OFFICIAL, None)).is_err());
+        assert!(pick_release(api(OFFICIAL, Some("sha512:abcd"))).is_err());
+        assert!(pick_release(api(OFFICIAL, Some("sha256:1234"))).is_err());
+        assert!(pick_release(api(OFFICIAL, Some(&format!("sha256:{}", "z".repeat(64))))).is_err());
+    }
+
+    #[test]
+    fn checks_download_fingerprint() {
+        let zip = zip_with("DWrite.dll", b"MZfake");
+        let good: String = Sha256::digest(&zip).iter().map(|b| format!("{b:02x}")).collect();
+        assert!(check_sha256(&zip, &good).is_ok());
+        let mut tampered = zip.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(check_sha256(&tampered, &good).is_err());
     }
 
     #[test]
@@ -232,6 +281,7 @@ mod tests {
         let rel = latest().unwrap();
         let bytes = agent().get(&rel.asset_url).header("User-Agent", USER_AGENT).call().unwrap()
             .body_mut().with_config().limit(MAX_DOWNLOAD).read_to_vec().unwrap();
+        check_sha256(&bytes, &rel.sha256).unwrap();
         let dll = dll_from_zip(&bytes).unwrap();
         place_dll(&game, &dll, &rel.tag, &game.join("record.json")).unwrap();
         println!("installed {} ({} bytes)", rel.tag, std::fs::metadata(dll_path(&game)).unwrap().len());

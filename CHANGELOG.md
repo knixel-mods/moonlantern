@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.1
+
+**Download:** `moonlantern-0.3.1-linux-x86_64.tar.gz`. MoonLantern 0.2.1 and newer offer this update by themselves.
+
+- **Safer Script Extender install**: the download is checked against the SHA-256 fingerprint GitHub lists for it. If it doesn't match, or no fingerprint is listed, nothing is installed.
+- **Damaged or tampered mods** can no longer crash MoonLantern by unpacking into gigabytes when it reads their details.
+- **Offline on start**: turning off "Check for updates when MoonLantern starts" in Settings now also skips the Script Extender check, so MoonLantern makes no internet requests until you press a button.
+
 ## v0.3.0
 
 **Download:** `moonlantern-0.3.0-linux-x86_64.tar.gz`. MoonLantern 0.2.1 and newer offer this update by themselves.

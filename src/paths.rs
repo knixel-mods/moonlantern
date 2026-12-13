@@ -59,9 +59,10 @@ pub struct Config {
     /// Make the order file read-only after saving, so the game can't reset it.
     #[serde(default)]
     pub lock_after_save: bool,
-    /// Don't look for a newer MoonLantern when it starts.
-    #[serde(default)]
-    pub skip_app_update_check: bool,
+    /// Stay offline when MoonLantern starts: no check for a newer MoonLantern or Script Extender.
+    /// (Read from the old name too, which only covered MoonLantern's own check.)
+    #[serde(default, alias = "skip_app_update_check")]
+    pub skip_update_checks: bool,
     /// Name of the profile (saved load order) the game's order belongs to.
     #[serde(default)]
     pub active_profile: String,
@@ -396,5 +397,14 @@ mod tests {
         // SAFETY: only this test reads XDG_DATA_HOME.
         unsafe { std::env::set_var("XDG_DATA_HOME", &base) };
         assert!(super::detect_data_dirs().contains(&d));
+    }
+
+    #[test]
+    fn old_update_check_setting_still_applies() {
+        let old: super::Config = serde_json::from_str(r#"{"skip_app_update_check": true}"#).unwrap();
+        assert!(old.skip_update_checks);
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(text.contains("\"skip_update_checks\":true"));
+        assert!(!serde_json::from_str::<super::Config>("{}").unwrap().skip_update_checks);
     }
 }
