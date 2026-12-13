@@ -74,7 +74,8 @@ fn pick(api: ApiRelease) -> Result<Option<AppRelease>, String> {
     match (find("-linux-x86_64.tar.gz"), find("-linux-x86_64.tar.gz.sha256")) {
         (Some(tarball), Some(checksum)) => Ok(Some(AppRelease {
             version: api.tag_name.trim_start_matches(['v', 'V']).to_string(),
-            page: api.html_url,
+            // Only ever open this project's own release pages in the browser.
+            page: if api.html_url.starts_with(&format!("{REPO}/releases/")) { api.html_url } else { format!("{REPO}/releases") },
             tarball,
             checksum,
         })),
@@ -217,6 +218,12 @@ mod tests {
         assert!(pick(release("v99.0.0", &ours)).unwrap().is_some());
         assert!(pick(release(&format!("v{CURRENT}"), &ours)).unwrap().is_none());
         assert!(pick(release("v99.0.0", "https://example.com/")).is_err(), "downloads from elsewhere are refused");
+        let mut own = release("v99.0.0", &ours);
+        own.html_url = format!("{REPO}/releases/tag/v99.0.0");
+        assert_eq!(pick(own).unwrap().unwrap().page, format!("{REPO}/releases/tag/v99.0.0"));
+        let mut other = release("v99.0.0", &ours);
+        other.html_url = "https://example.com/notes".into();
+        assert_eq!(pick(other).unwrap().unwrap().page, format!("{REPO}/releases"), "pages elsewhere aren't opened");
     }
 
     #[test]
