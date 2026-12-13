@@ -290,12 +290,13 @@ impl ModManagerApp {
             app.cfg.last_seen_version = selfupdate::CURRENT.to_string();
             let _ = app.cfg.save();
         }
-        if app.shot.is_none() && !app.cfg.skip_app_update_check {
+        // The only network use on start; one Settings switch turns both off.
+        if app.shot.is_none() && !app.cfg.skip_update_checks {
             app.app_update_check(&cc.egui_ctx, false);
-        }
-        // Look for a Script Extender update in the background when one is installed.
-        if app.shot.is_none() && app.locs.script_extender_installed() == Some(true) {
-            app.se_start(&cc.egui_ctx, false);
+            // Look for a Script Extender update in the background when one is installed.
+            if app.locs.script_extender_installed() == Some(true) {
+                app.se_start(&cc.egui_ctx, false);
+            }
         }
         app
     }
@@ -1777,9 +1778,10 @@ impl ModManagerApp {
                 folder(ui, "Game install folder", "The folder that holds bin and Data, e.g. …/steamapps/common/Baldurs Gate 3", &mut draft.game_dir, paths::detect_game_dirs());
                 ui.checkbox(&mut draft.lock_after_save, "Lock the order file after saving")
                     .on_hover_text("Makes it read-only so the game can't reset your mods when it starts");
-                let mut check = !draft.skip_app_update_check;
-                ui.checkbox(&mut check, "Check for new MoonLantern versions when it starts");
-                draft.skip_app_update_check = !check;
+                let mut check = !draft.skip_update_checks;
+                ui.checkbox(&mut check, "Check for updates when MoonLantern starts")
+                    .on_hover_text("Asks GitHub for a newer MoonLantern and, if it's installed, a newer Script Extender. Turned off, MoonLantern only goes online when you press a button.");
+                draft.skip_update_checks = !check;
                 ui.add_space(10.0);
                 ui.separator();
                 if ui.button("ⓘ  About MoonLantern…").clicked() {

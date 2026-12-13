@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Safer Script Extender install**: the download is checked against the SHA-256 fingerprint GitHub lists for it. If it doesn't match, or no fingerprint is listed, nothing is installed.
+- **Offline on start**: turning off "Check for updates when MoonLantern starts" in Settings now also skips the Script Extender check, so MoonLantern makes no internet requests until you press a button.
 
 ## v0.3.0
 
