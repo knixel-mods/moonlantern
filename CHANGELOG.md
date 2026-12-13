@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Safer Script Extender install**: the download is checked against the SHA-256 fingerprint GitHub lists for it. If it doesn't match, or no fingerprint is listed, nothing is installed.
+
 ## v0.3.0
 
 **Download:** `moonlantern-0.3.0-linux-x86_64.tar.gz`. MoonLantern 0.2.1 and newer offer this update by themselves.
